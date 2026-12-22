@@ -111,6 +111,11 @@ def load_prices(ticker, start, end="", interval="1d"):
     return d
 
 
+def read_columns(src):
+    """Names a [[data]] file adds to the rules."""
+    return _read_csv(src["file"], src.get("date_column")).columns
+
+
 def add_extra(d, ticker, sources):
     """Merge the user's own CSV columns into the price table."""
     d = d.copy()

@@ -1,8 +1,10 @@
 """Builds the HTML report, CSV files and terminal summary."""
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from .indicators import adx, atr, rsi, sma
@@ -55,38 +57,64 @@ def _trade_rows(d, trades):
     } for t in trades]
 
 
-def build(results, settings_text, out_dir, stamp):
-    """results: list of (ticker, price table, start index, [strategy results], buy-and-hold result)"""
-    payload = {"settings": settings_text, "created": stamp, "tickers": []}
-    trades_out, equity_out = [], []
-    for ticker, d, start, runs, hold in results:
+def _clean(v):
+    """Round numbers and turn NaN into null, all the way down."""
+    if isinstance(v, dict):
+        return {k: _clean(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_clean(x) for x in v]
+    if isinstance(v, (bool, str)) or v is None:
+        return v
+    if isinstance(v, (int, np.integer)):
+        return int(v)
+    return _num(v)
+
+
+def payload(results, settings_text):
+    """Everything the page needs, as plain JSON-ready data."""
+    out = {"settings": settings_text, "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "tickers": []}
+    for ticker, d, start, runs, hold, cases in results:
         view = d.iloc[start:]
         entry = {"ticker": ticker, "dates": _dates(view.index), "close": [_num(v) for v in view.close],
-                 "snapshot": snapshot(d), "runs": []}
+                 "snapshot": snapshot(d), "cases": _clean(cases), "runs": []}
         for r in [*runs, hold]:
-            rows = _trade_rows(d, r["trades"])
             tuning = r["tuning"] and {**r["tuning"], "split": r["tuning"]["split"] - start}
             entry["runs"].append({
-                "name": r["name"], "params": r["params"], "metrics": {k: _num(v) for k, v in r["metrics"].items()},
-                "equity": [_num(v, 2) for v in r["equity"]], "trades": rows, "tuning": tuning,
-                "warnings": r["warnings"], "status": r["status"], "rules": r.get("rules", {})})
-            trades_out += [{"ticker": ticker, "strategy": r["name"], **row} for row in rows]
-            equity_out.append(r["equity"].rename("equity").rename_axis("date").reset_index()
-                              .assign(ticker=ticker, strategy=r["name"]))
-        payload["tickers"].append(entry)
+                "name": r["name"], "style": r.get("style", ""), "params": r["params"], "metrics": _clean(r["metrics"]),
+                "equity": [_num(v, 2) for v in r["equity"]], "trades": _trade_rows(d, r["trades"]),
+                "tuning": _clean(tuning), "warnings": r["warnings"], "status": r["status"], "rules": r.get("rules", {})})
+        out["tickers"].append(entry)
+    return out
 
+
+def page(data=None, app=None):
+    """The HTML page. `app` is only given when served by app.py."""
+    def js(v):
+        return json.dumps(v, allow_nan=False).replace("<", "\\u003c")
+    html = TEMPLATE.read_text(encoding="utf-8")
+    return html.replace("/*DATA*/null", js(data)).replace("/*APP*/null", js(app))
+
+
+def save(results, settings_text, out_dir):
+    """Write report.html, trades.csv and equity.csv to a new folder."""
+    content = payload(results, settings_text)
+    trades, equity = [], []
+    for entry, (ticker, _, _, runs, hold, _) in zip(content["tickers"], results):
+        for shown, r in zip(entry["runs"], [*runs, hold]):
+            trades += [{"ticker": ticker, "strategy": r["name"], **row} for row in shown["trades"]]
+            equity.append(r["equity"].rename("equity").rename_axis("date").reset_index()
+                          .assign(ticker=ticker, strategy=r["name"]))
     names = "-".join(re.sub(r"[^\w.-]+", "_", Path(r[0]).stem if r[0].lower().endswith(".csv") else r[0]) for r in results[:4])
-    folder = Path(out_dir) / f"{re.sub(r'[: ]', '-', stamp)}_{names}"
+    folder = Path(out_dir) / f"{re.sub(r'[: ]', '-', content['created'])}_{names}"
     folder.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(trades_out).to_csv(folder / "trades.csv", index=False)
-    pd.concat(equity_out).to_csv(folder / "equity.csv", index=False)
-    blob = json.dumps(payload, default=float).replace("<", "\\u003c")
-    page = folder / "report.html"
-    page.write_text(TEMPLATE.read_text(encoding="utf-8").replace("/*DATA*/null", blob), encoding="utf-8")
-    return page
+    pd.DataFrame(trades).to_csv(folder / "trades.csv", index=False)
+    pd.concat(equity).to_csv(folder / "equity.csv", index=False)
+    file = folder / "report.html"
+    file.write_text(page(content), encoding="utf-8")
+    return file
 
 
-def print_summary(ticker, d, start, runs, hold):
+def print_summary(ticker, d, start, runs, hold, cases):
     f = lambda v, spec=".1f", unit="": "-" if v is None else format(v, spec) + unit
     print(f"\n{ticker}   {_dates(d.index[[start]])[0]} to {_dates(d.index[[-1]])[0]}")
     print(f"  {'Strategy':<30}{'Return':>10}{'Per year':>10}{'Worst drop':>12}{'Sharpe':>8}{'Trades':>8}{'Win rate':>10}")
@@ -101,3 +129,8 @@ def print_summary(ticker, d, start, runs, hold):
                   f"returned {best['test']['return']:.1f}% (buy and hold: {h['return']:.1f}%).")
         for w in r["warnings"]:
             print(f"  ! {r['name']}: {w}")
+    print(f"\n  Best in each market condition (picked before {_dates(d.index[[start + cases['split']]])[0]}, checked after):")
+    for c in cases["rows"]:
+        now = " (now)" if c["now"] else ""
+        best = runs[c["best"]]["name"] if c["best"] is not None else "-"
+        print(f"    {c['name'] + now:<18}{best[:29]:<30}{c['verdict']}")

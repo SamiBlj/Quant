@@ -1,6 +1,6 @@
-"""Run your backtests:  uv run backtest.py
+"""Run backtests from the terminal:  uv run backtest.py   (for the app: uv run app.py)
 
-Everything is set in config.toml. For a quick one-off test:
+Everything is set in config.toml. Add --library to include the ready-made strategies. For a quick one-off test:
   uv run backtest.py --ticker TSLA --buy "rsi(14) < 30" --sell "rsi(14) > 60"
 """
 import argparse
@@ -8,14 +8,14 @@ import dataclasses
 import sys
 import tomllib
 import webbrowser
-from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 
 import my_indicators  # noqa: F401  (registers your own indicators)
-from backtester import data, engine, report
+from backtester import conditions, data, engine, report
 from backtester.indicators import INDICATORS
+from backtester.library import LIBRARY
 from backtester.rules import RuleError
 
 GENERAL = {"tickers": [], "start": "2015-01-01", "end": "", "interval": "1d", "train_pct": 70}
@@ -45,6 +45,38 @@ def make_settings(values, where):
     return s
 
 
+def check(general, base, strategies):
+    """Validate settings and strategies from config.toml or the app. Returns clean copies."""
+    general, strategies = dict(general), [dict(st) for st in strategies]
+    if not general["tickers"] or not strategies:
+        raise ConfigError("Add at least one ticker and one strategy")
+    if general["interval"] not in INTERVALS:
+        raise ConfigError(f"interval must be one of {', '.join(INTERVALS)}")
+    if not 10 <= general["train_pct"] <= 90:
+        raise ConfigError("train_pct must be between 10 and 90")
+    for k in ("start", "end"):
+        try:
+            general[k] = pd.Timestamp(general[k]).strftime("%Y-%m-%d") if general[k] else ""
+        except ValueError:
+            raise ConfigError(f"{k} must be a date like 2020-01-31")
+    if not general["start"]:
+        raise ConfigError("start needs a date like 2015-01-01")
+
+    names = set()
+    for i, st in enumerate(strategies, 1):
+        st.setdefault("name", f"Strategy {i}")
+        where = f"strategy '{st['name']}'"
+        check_keys(st, {"name", "style", "params", *engine.RULES, *RISK}, where)
+        if st["name"] in names:
+            raise ConfigError(f"Two strategies are called '{st['name']}'")
+        names.add(st["name"])
+        if not (st.get("buy") or st.get("short")):
+            raise ConfigError(f"{where} needs a buy or short rule")
+        risk = {k: v for k, v in st.items() if k in RISK}
+        st["settings"] = make_settings({**base, **risk}, where)
+    return general, strategies
+
+
 def load_config(args):
     try:
         cfg = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -67,32 +99,10 @@ def load_config(args):
     strategies = cfg.get("strategy", [])
     if args.buy or args.short:
         strategies = [{"name": "Quick test", **{k: getattr(args, k) for k in engine.RULES if getattr(args, k)}}]
-    if not general["tickers"] or not strategies:
-        raise ConfigError("Add at least one ticker and one [[strategy]] to config.toml")
-    if general["interval"] not in INTERVALS:
-        raise ConfigError(f"interval must be one of {', '.join(INTERVALS)}")
-    if not 10 <= general["train_pct"] <= 90:
-        raise ConfigError("train_pct must be between 10 and 90")
-    for k in ("start", "end"):
-        try:
-            general[k] = pd.Timestamp(general[k]).strftime("%Y-%m-%d") if general[k] else ""
-        except ValueError:
-            raise ConfigError(f"{k} must be a date like 2020-01-31")
-    if not general["start"]:
-        raise ConfigError("start needs a date like 2015-01-01")
-
-    names = set()
-    for i, st in enumerate(strategies, 1):
-        st.setdefault("name", f"Strategy {i}")
-        where = f"strategy '{st['name']}'"
-        check_keys(st, {"name", "params", *engine.RULES, *RISK}, where)
-        if st["name"] in names:
-            raise ConfigError(f"Two strategies are called '{st['name']}'")
-        names.add(st["name"])
-        if not (st.get("buy") or st.get("short")):
-            raise ConfigError(f"{where} needs a buy or short rule")
-        risk = {k: v for k, v in st.items() if k in RISK}
-        st["settings"] = make_settings({**base, **risk}, where)
+    if args.library:
+        mine = {st.get("name") for st in strategies}
+        strategies = strategies + [st for st in LIBRARY if st["name"] not in mine]
+    general, strategies = check(general, base, strategies)
     for src in cfg.get("data", []):
         check_keys(src, {"file", "date_column", "ticker", "delay_days"}, "[[data]]")
         if "file" not in src:
@@ -100,6 +110,36 @@ def load_config(args):
         if src.get("delay_days", 1) < 0:
             raise ConfigError("delay_days can't be negative: that would use future data")
     return general, make_settings(base, "[settings]"), strategies, cfg.get("data", [])
+
+
+def run_all(general, base, strategies, sources):
+    """Test every strategy on every ticker. Returns (results, error messages)."""
+    symbol = data.symbol_loader(general["start"], general["end"], general["interval"])
+    results, errors = [], []
+    for ticker in general["tickers"]:
+        ticker = ticker if ticker.lower().endswith(".csv") else ticker.upper()
+        try:
+            d = data.load_prices(ticker, general["start"], general["end"], general["interval"])
+            d = data.add_extra(d, ticker, sources)
+            start = int(d.index.searchsorted(pd.Timestamp(general["start"])))
+            split = start + int((len(d) - start) * general["train_pct"] / 100)
+            runs = []
+            for st in strategies:
+                r = engine.run_strategy(d, st, st["settings"], start, symbol, general["train_pct"])
+                r["rules"] = {k: v for k, v in st.items() if k in (*engine.RULES, *RISK) and v}
+                r["style"] = st.get("style", "Your strategies")
+                runs.append(r)
+            hold = engine.buy_and_hold(d, base, start)
+            cases = conditions.analyze(d, start, split, runs, hold, base.cash)
+            results.append((ticker, d, start, runs, hold, cases))
+        except (data.DataError, RuleError) as e:
+            errors.append(f"{ticker}: {e}")
+    return results, errors
+
+
+def describe(general, base):
+    return (f"${base.cash:,.0f} start, {base.slippage_pct:g}% slippage and {base.commission_pct:g}% + "
+            f"${base.commission_flat:g} commission per side, {general['interval']} bars")
 
 
 def main():
@@ -112,6 +152,7 @@ def main():
     ap.add_argument("--end")
     ap.add_argument("--interval", choices=INTERVALS)
     ap.add_argument("--no-open", action="store_true", help="don't open the report in the browser")
+    ap.add_argument("--library", action="store_true", help="also test the ready-made strategies")
     ap.add_argument("--list", action="store_true", help="list every indicator")
     args = ap.parse_args()
 
@@ -126,33 +167,18 @@ def main():
         print(f"Config problem: {e}")
         return 1
 
-    symbol = data.symbol_loader(general["start"], general["end"], general["interval"])
-    results, failed = [], False
-    for ticker in general["tickers"]:
-        ticker = ticker if ticker.lower().endswith(".csv") else ticker.upper()
-        try:
-            d = data.load_prices(ticker, general["start"], general["end"], general["interval"])
-            d = data.add_extra(d, ticker, sources)
-            start = int(d.index.searchsorted(pd.Timestamp(general["start"])))
-            runs = []
-            for st in strategies:
-                r = engine.run_strategy(d, st, st["settings"], start, symbol, general["train_pct"])
-                r["rules"] = {k: v for k, v in st.items() if k in (*engine.RULES, *RISK)}
-                runs.append(r)
-            results.append((ticker, d, start, runs, engine.buy_and_hold(d, base, start)))
-            report.print_summary(*results[-1])
-        except (data.DataError, RuleError) as e:
-            print(f"\n{ticker}: {e}")
-            failed = True
+    results, errors = run_all(general, base, strategies, sources)
+    for r in results:
+        report.print_summary(*r)
+    for e in errors:
+        print(f"\n{e}")
     if not results:
         return 1
-    text = (f"${base.cash:,.0f} start, {base.slippage_pct}% slippage and {base.commission_pct}% + "
-            f"${base.commission_flat:g} commission per side, {general['interval']} bars")
-    page = report.build(results, text, "reports", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    page = report.save(results, describe(general, base), "reports")
     print(f"\nReport: {page}")
     if not args.no_open:
         webbrowser.open(page.resolve().as_uri())
-    return 1 if failed else 0
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

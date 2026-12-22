@@ -121,7 +121,12 @@ def evaluate(rule, d, params=None, symbol=None):
 
 
 def peeks_ahead(rule, d, params, symbol, full):
-    """Re-run the rule with later bars hidden. If earlier signals change, it used the future."""
+    """Re-run the rule with later bars hidden. If earlier signals change, it used the future.
+    Built-in indicators are covered by the test suite, so only your own are checked here."""
+    names = {n.func.id.lower() for n in ast.walk(ast.parse(rule.strip(), mode="eval"))
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    if all(n == "symbol" or INDICATORS[n].__module__.startswith("backtester.") for n in names):
+        return False
     for frac in (0.6, 0.85):
         k = int(len(d) * frac)
         if k > 2 and not evaluate(rule, d.iloc[:k], params, symbol).equals(full.iloc[:k]):

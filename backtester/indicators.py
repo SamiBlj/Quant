@@ -18,6 +18,13 @@ def indicator(fn):
     return fn
 
 
+def _lag(x, n):
+    """x from n bars ago. Refuses negative n, which would be the future."""
+    if n < 0:
+        raise ValueError("can't look into the future: use a positive number of bars")
+    return x.shift(n)
+
+
 def _wilder(x, n):
     return x.ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
 
@@ -94,7 +101,7 @@ def macd_hist(x, fast=12, slow=26, signal=9):
 @indicator
 def roc(x, n=10):
     """Percent change over n bars"""
-    return 100 * (x / x.shift(n) - 1)
+    return 100 * (x / _lag(x, n) - 1)
 
 
 @indicator
@@ -205,9 +212,7 @@ def mfi(d, n=14):
 @indicator
 def prev(x, n=1):
     """Value n bars ago"""
-    if n < 0:
-        raise ValueError("prev() cannot look into the future: use a positive number")
-    return x.shift(n)
+    return _lag(x, n)
 
 
 @indicator

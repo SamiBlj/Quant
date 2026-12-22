@@ -1,0 +1,27 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Open the backtester app",
+      "type": "process",
+      "command": "${userHome}/.local/bin/uv",
+      "args": ["run", "app.py"],
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "Run config.toml in the terminal",
+      "type": "process",
+      "command": "${userHome}/.local/bin/uv",
+      "args": ["run", "backtest.py"],
+      "problemMatcher": []
+    },
+    {
+      "label": "Run tests",
+      "type": "process",
+      "command": "${userHome}/.local/bin/uv",
+      "args": ["run", "pytest", "-q"],
+      "problemMatcher": []
+    }
+  ]
+}

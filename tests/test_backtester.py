@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import app
 import backtest
 from backtester import data, engine
 from backtester.indicators import INDICATORS, indicator
@@ -130,8 +131,7 @@ def test_candles():
 @pytest.mark.parametrize("name", sorted(INDICATORS))
 def test_no_builtin_uses_the_future(name):
     d = random_prices(300)
-    args = {"crosses_above": "close, sma(20)", "crosses_below": "close, sma(20)"}.get(name, "")
-    v = f"{name}({args})"
+    v = app.example_use(name, INDICATORS[name])
     boolean = True
     try:
         evaluate(v, d)

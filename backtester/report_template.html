@@ -2,8 +2,8 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Backtest report</title>
 <style>
-:root{color-scheme:light;--page:#f9f9f9;--card:#fff;--ink:#191919;--ink2:#666;--grid:#e7e7e7;--axis:#c2c2c2;--strat:#257de0;--hold:#f47230;--in:#008a17;--out:#ec4647;--sel:#eaf2fc}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#0b0b0b;--card:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--strat:#338ced;--hold:#e76624;--in:#0aac23;--out:#eb6263;--sel:#1c2b3d}}
+:root{color-scheme:light;--page:#f9f9f9;--card:#fff;--ink:#191919;--ink2:#666;--grid:#e7e7e7;--axis:#c2c2c2;--strat:#257de0;--hold:#f47230;--in:#008a17;--out:#ec4647;--sel:#eaf2fc;--pos:37,125,224;--neg:236,70,71}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#0b0b0b;--card:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--strat:#338ced;--hold:#e76624;--in:#0aac23;--out:#eb6263;--sel:#1c2b3d;--pos:51,140,237;--neg:235,98,99}}
 *{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
 main{max-width:1080px;margin:auto;padding:28px 20px 60px}h1{font-size:26px;margin:0}h2{font-size:17px;margin:0 0 4px}
 p{margin:4px 0}.sub{color:var(--ink2);font-size:13px}.card{background:var(--card);border:1px solid var(--grid);border-radius:10px;padding:18px;margin-top:16px}
@@ -18,9 +18,31 @@ code{font:13px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}.warn{margin-
 .legend{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;color:var(--ink2);margin:6px 0}.legend i{font-style:normal;margin-right:6px}
 .line{display:inline-block;width:16px;height:2px;vertical-align:middle}.plot{position:relative}svg{display:block;width:100%}svg text{fill:var(--ink2);font-size:12px}
 .tip{position:absolute;top:4px;pointer-events:none;background:var(--card);border:1px solid var(--axis);border-radius:8px;padding:7px 10px;font-size:13px;white-space:nowrap}.tip b{font-weight:600}
+form{display:grid;gap:14px}.row{display:flex;gap:12px;flex-wrap:wrap;align-items:end}label{font-size:13px;color:var(--ink2);display:grid;gap:4px}
+input,select{font:inherit;color:var(--ink);background:var(--page);border:1px solid var(--axis);border-radius:8px;padding:7px 10px;min-width:0}input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--strat);outline-offset:1px}
+#f_tickers{width:min(300px,80vw);font-size:17px;font-weight:600;text-transform:uppercase}#f_tickers::placeholder{text-transform:none;font-weight:400}.go{background:#2370cd;border-color:#2370cd;color:#fff;font-weight:600;padding:8px 22px}.go:disabled{opacity:.6;cursor:wait}
+summary{cursor:pointer;font-weight:600}details>div{margin-top:12px}.checks{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:3px 14px}.check{display:flex;gap:8px;align-items:center;color:var(--ink);font-size:14px}.check input{margin:0;padding:0}
+.grp{margin:14px 0 4px;font-size:13px;color:var(--ink2)}.rules{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px}.rules input{font:13px ui-monospace,Menlo,monospace}.small input{width:110px}
+.ind{display:flex;flex-wrap:wrap;gap:6px}.ind button{font:12px ui-monospace,Menlo,monospace;padding:3px 8px}#indHelp{min-height:22px}.msg{white-space:pre-wrap;margin-top:10px}#err:empty,#busy:empty{display:none}#busy{color:var(--ink2)}
+.link{border:0;padding:0;text-decoration:underline;color:var(--ink2);font-size:13px}td small{color:var(--ink2);font-size:12px}td.wrap{white-space:normal;min-width:130px;text-align:left}td.wrap:first-child{min-width:200px}#best th{white-space:normal;vertical-align:bottom}#best th:nth-child(-n+3){text-align:left}#heat th{position:sticky;top:0;background:var(--card)}[hidden]{display:none!important}
 </style></head><body><main>
-<h1>Backtest report</h1><p class="sub" id="meta"></p><div id="tabs"></div>
+<h1 id="h1">Backtest report</h1>
+<section class="card" id="app" hidden><form id="form">
+<div class="row"><label>Stocks (separate with spaces)<input id="f_tickers" required autocomplete="off" spellcheck="false" placeholder="e.g. TSLA NVDA"></label>
+<label>From<input id="f_start" type="date" required></label><label>To (empty = today)<input id="f_end" type="date"></label><label>Bars<select id="f_interval"></select></label>
+<button class="go" id="go">Run backtest</button></div><p class="msg" style="margin:0" id="err" role="alert"></p><p id="busy" role="status"></p>
+<details id="dStrat"><summary>Strategies to compare (<span id="count"></span>)</summary><div><button type="button" class="link" id="all">Select all</button> &nbsp; <button type="button" class="link" id="none">Clear all</button><div id="strats"></div></div></details>
+<details id="dOwn"><summary>Build your own strategy</summary><div>
+<p class="sub">Write conditions like <code>rsi(14) &lt; 30 and close &gt; sma(200)</code>. Click an indicator to insert it where your cursor was.</p>
+<div class="rules"><label>Name<input id="o_name" maxlength="60" placeholder="My strategy"></label><label>Buy when<input id="o_buy" spellcheck="false" autocomplete="off"></label><label>Sell when<input id="o_sell" spellcheck="false" autocomplete="off"></label><label>Short when (optional)<input id="o_short" spellcheck="false" autocomplete="off"></label><label>Cover short when (optional)<input id="o_cover" spellcheck="false" autocomplete="off"></label></div>
+<div class="row small" style="margin-top:12px"><label>Stop loss %<input id="o_stop_loss_pct" type="number" min="0" step="any"></label><label>Take profit %<input id="o_take_profit_pct" type="number" min="0" step="any"></label><label>Trailing stop %<input id="o_trailing_stop_pct" type="number" min="0" step="any"></label><label>Max bars held<input id="o_max_hold_bars" type="number" min="0" step="1"></label><button type="button" id="add">Add strategy</button></div><p class="msg" id="ownMsg" role="status"></p>
+<div class="row"><label>Find an indicator<input id="find" type="search" placeholder="e.g. supertrend, volume"></label><p class="sub" id="indHelp"></p></div><div id="inds"></div></div></details>
+<details><summary>Account and costs</summary><div class="row small"><label>Starting cash $<input id="f_cash" type="number" min="1" step="any"></label><label>% used per trade<input id="f_position_pct" type="number" min="1" max="100" step="any"></label><label>Slippage % per side<input id="f_slippage_pct" type="number" min="0" step="any"></label><label>Commission %<input id="f_commission_pct" type="number" min="0" step="any"></label><label>Commission $<input id="f_commission_flat" type="number" min="0" step="any"></label></div></details>
+</form></section>
+<div id="results"><p class="sub" id="meta" style="margin-top:16px"></p><div id="tabs"></div>
 <section class="card"><h2 id="snapT"></h2><p class="sub">Indicator readings on the last completed bar</p><dl id="snap"></dl></section>
+<section class="card"><h2>What worked in which conditions</h2><p class="sub" id="caseP"></p><div class="scroll"><table id="best"></table></div>
+<h2 style="margin-top:24px">Every strategy by condition</h2><p class="sub">Average yearly pace while the stock was in each condition, over the whole period. Blue made money, red lost money. Select a condition to sort by it.</p><div class="scroll" style="max-height:560px;overflow:auto"><table id="heat"></table></div></section>
 <section class="card"><h2>Strategies compared</h2><p class="sub">Select a strategy to see its details below</p><div class="scroll"><table id="cmp"></table></div></section>
 <section class="card"><h2 id="name"></h2><div id="rules"></div><p id="status"></p><div id="warn"></div></section>
 <section class="card" id="tuneCard"><h2>Did the tuning hold up?</h2><p class="sub" id="tuneP"></p><div class="scroll"><table id="tune"></table></div></section>
@@ -29,15 +51,15 @@ code{font:13px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}.warn{margin-
 <section class="card"><h2>Price and trades</h2><div class="legend" id="lg3"></div><div class="plot" id="c3"></div></section>
 <section class="card"><h2>Trades</h2><div id="trades"><table id="tt"></table></div></section>
 <p class="sub" style="margin-top:20px">Past results don't predict future ones. This is a simulation: it leaves out taxes, short-borrowing fees and interest on cash, and assumes every order fills. Prices are adjusted for splits and dividends, so they can differ from the prices quoted at the time.</p>
-</main><script>
-const DATA=/*DATA*/null;
+</div></main><script>
+let DATA=/*DATA*/null;const APP=/*APP*/null;
 const $=id=>document.getElementById(id);
 const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e};
 const NS="http://www.w3.org/2000/svg";
 const sv=(tag,at,text)=>{const e=document.createElementNS(NS,tag);for(const k in at)e.setAttribute(k,at[k]);if(text!=null)e.textContent=text;return e};
 const n=(v,d=1)=>v==null?"–":v.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d});
 const pct=v=>v==null?"–":n(v)+"%",usd=v=>v==null?"–":(v<0?"-$":"$")+n(Math.abs(v),0);
-let T=0,S=0;
+let T=0,S=0,SORT=null;
 function table(t,head,rows,sel){t.replaceChildren();const h=el("tr");head.forEach(x=>{const c=el("th",x);c.scope="col";h.append(c)});const th=el("thead");th.append(h);const b=el("tbody");
  rows.forEach((r,i)=>{const tr=el("tr",null,i===sel?"sel":"");r.forEach(x=>{const td=el("td");td.append(x instanceof Node?x:String(x));tr.append(td)});b.append(tr)});t.append(th,b)}
 function legend(id,items){$(id).replaceChildren(...items.map(([c,t,sym])=>{const s=el("span"),k=el("i",sym||"");if(sym)k.style.color=c;else{k.className="line";k.style.background=c}s.append(k,t);return s}))}
@@ -60,11 +82,24 @@ function chart(id,dates,series,fmt,opt={}){
  const hide=()=>{tip.hidden=true;cross.setAttribute("visibility","hidden")};
  g.onpointermove=e=>show(Math.round((e.clientX-g.getBoundingClientRect().left-L)/(W-L-R)*(N-1)));g.onpointerleave=hide;g.onblur=hide;g.onfocus=()=>{if(g.matches(":focus-visible"))show(cur)};
  g.onkeydown=e=>{const s={ArrowLeft:-1,ArrowRight:1}[e.key];if(s){e.preventDefault();show(cur+s*(e.shiftKey?20:1))}}}
+function cases(t){
+ const C=t.cases,name=i=>t.runs[i].name,now=C.rows.filter(r=>r.now).map(r=>r.name.toLowerCase());
+ $("caseP").textContent=(now.length?`At the last close ${t.ticker} was in: ${now.join(" and ")}. `:"")+`For each condition, the winner is the strategy with the best return for its risk before ${t.dates[C.split]}. "Later" is what it did after that date, compared with simply holding.`;
+ table($("best"),["Condition","Best strategy","Did it hold up?","Yearly pace then","Holding then","Yearly pace later","Holding later","Share of time"],C.rows.map(r=>{
+  const c=el("div");c.append(el("div",r.name+(r.now?" (now)":"")));c.append(el("small",r.about));let b="–";if(r.best!=null){b=el("button",name(r.best));b.onclick=()=>{S=r.best;draw();$("name").scrollIntoView({behavior:"smooth"})}}
+  return[c,b,r.verdict,pct(r.early?.pace),pct(r.hold_early?.pace),pct(r.late?.pace),pct(r.hold_late?.pace),n(r.share,0)+"%"]}));
+ $("best").querySelectorAll("td:nth-child(-n+3)").forEach(x=>x.classList.add("wrap"));
+ const ord=t.runs.slice(0,-1).map((_,i)=>i),val=(r,i)=>r.all[i]?.pace;if(SORT!=null)ord.sort((a,b)=>(val(C.rows[SORT],b)??-1e9)-(val(C.rows[SORT],a)??-1e9));
+ table($("heat"),["Strategy",...C.rows.map(r=>r.name)],[["Buy and hold",...C.rows.map(r=>pct(r.hold_all?.pace))],...ord.map(i=>[name(i),...C.rows.map(r=>pct(val(r,i)))])]);
+ [...$("heat").tHead.rows[0].cells].slice(1).forEach((h,k)=>{const b=el("button",C.rows[k].name+(SORT===k?" ▼":""));b.className="link";b.setAttribute("aria-pressed",SORT===k);b.onclick=()=>{SORT=SORT===k?null:k;cases(t)};h.replaceChildren(b)});
+ [...$("heat").tBodies[0].rows].forEach((tr,q)=>C.rows.forEach((r,k)=>{const v=q?val(r,ord[q-1]):r.hold_all?.pace;if(v!=null)tr.cells[k+1].style.background=`rgba(var(--${v<0?"neg":"pos"}),${Math.min(.5,Math.abs(v)/120).toFixed(2)})`}));
+}
 function draw(){
  const t=DATA.tickers[T],hold=t.runs.at(-1),r=t.runs[S],m=r.metrics,isHold=r===hold;
  $("meta").textContent=`${t.dates[0]} to ${t.dates.at(-1)} · ${DATA.settings} · run ${DATA.created}`;
  $("tabs").replaceChildren(...(DATA.tickers.length>1?DATA.tickers.map((k,i)=>{const b=el("button",k.ticker);b.setAttribute("aria-pressed",i===T);b.onclick=()=>{T=i;draw()};return b}):[]));
  $("snapT").textContent=t.ticker+" at the last close";$("snap").replaceChildren(...Object.entries(t.snapshot).map(([k,v])=>{const d=el("div"),p=k.endsWith("%");d.append(el("dt",p?k.slice(0,-2):k),el("dd",v==null?"–":p?(v>0&&!k.includes("ATR")?"+":"")+n(v)+"%":n(v,k==="Last close"?2:1)));return d}));
+ cases(t);
  table($("cmp"),["Strategy","Total return","Per year","Worst drop","Sharpe","Trades","Win rate","Profit factor","Time invested"],t.runs.map((q,i)=>{const b=el("button",q.name),z=q.metrics;b.setAttribute("aria-label","Show "+q.name);b.onclick=()=>{S=i;draw()};return[b,pct(z.return),pct(z.cagr),pct(z.drawdown),n(z.sharpe,2),z.trades,z.win_rate==null?"–":n(z.win_rate,0)+"%",n(z.profit_factor,2),n(z.exposure,0)+"%"]}),S);
  $("name").textContent=r.name;$("rules").replaceChildren(...Object.entries(r.rules).map(([k,v])=>{const p=el("p");p.append(el("span",k.replaceAll("_"," ").replace(" pct"," %")+": ","sub"),el("code",v));return p}));
  const ps=Object.entries(r.params);if(ps.length){const p=el("p");p.append(el("span","settings used: ","sub"),el("code",ps.map(([k,v])=>k+" = "+v).join(", ")));$("rules").append(p)}
@@ -80,5 +115,29 @@ function draw(){
  chart("c3",t.dates,[{n:"Close",c:"var(--ink2)",v:t.close}],(v,tip)=>n(v,tip||v%1?2:0),{marks:mk,h:320,label:"Closing price with trades"});
  table($("tt"),["Side","Entered","At","Exited","At","Profit","Profit %","Why it closed"],r.trades.toReversed().map(q=>[q.side,q.entry_date,n(q.entry,2),q.exit_date||"–",n(q.exit,2),usd(q.pnl),pct(q.pct),q.reason]));
 }
-draw();let w;addEventListener("resize",()=>{clearTimeout(w);w=setTimeout(draw,120)});
+const app=()=>{
+ $("app").hidden=false;$("h1").textContent="Strategy backtester";document.title="Strategy backtester";
+ const KEY="backtester",saved=(()=>{try{return JSON.parse(localStorage.getItem(KEY))||{}}catch{return{}}})(),F=["tickers","start","end","interval","cash","position_pct","slippage_pct","commission_pct","commission_flat"],RISK=["stop_loss_pct","take_profit_pct","trailing_stop_pct","max_hold_bars"],RULE=["buy","sell","short","cover"];
+ let own=saved.own||[],off=new Set(saved.off||[]);APP.intervals.forEach(([v,t])=>{const o=el("option",t);o.value=v;$("f_interval").append(o)});
+ F.forEach(k=>$("f_"+k).value=saved.form?.[k]??APP.defaults[k]);
+ const form=()=>Object.fromEntries(F.map(k=>[k,$("f_"+k).value])),store=()=>{try{localStorage.setItem(KEY,JSON.stringify({own,off:[...off],form:form()}))}catch{}};
+ const every=()=>[...own.map(s=>({...s,style:"Your strategies",mine:true})),...APP.strategies];
+ const list=()=>{const g=Map.groupBy?Map.groupBy(every(),s=>s.style):every().reduce((m,s)=>(m.has(s.style)?m.get(s.style).push(s):m.set(s.style,[s]),m),new Map());$("strats").replaceChildren(...[...g].flatMap(([k,ss])=>{const box=el("div",null,"checks");ss.forEach(s=>{const l=el("label",null,"check"),c=el("input");c.type="checkbox";c.checked=!off.has(s.name);c.onchange=()=>{c.checked?off.delete(s.name):off.add(s.name);count();store()};l.append(c,el("span",s.name));l.title=RULE.filter(r=>s[r]).map(r=>r+": "+s[r]).join("\n");
+   if(s.mine){const x=el("button","remove","link");x.type="button";x.setAttribute("aria-label","Remove "+s.name);x.onclick=()=>{own=own.filter(o=>o.name!==s.name);list();store()};l.append(x)}box.append(l)});return[el("p",k,"grp"),box]}));count()};
+ const picked=()=>every().filter(s=>!off.has(s.name)),count=()=>$("count").textContent=picked().length+" selected";
+ $("all").onclick=()=>{off.clear();list();store()};$("none").onclick=()=>{off=new Set(every().map(s=>s.name));list();store()};
+ let last=$("o_buy");RULE.forEach(r=>$("o_"+r).onfocus=e=>last=e.target);
+ const inds=()=>{const q=$("find").value.trim().toLowerCase();$("inds").replaceChildren(...APP.indicators.flatMap(([g,items])=>{const m=items.filter(i=>(i.name+" "+i.about+" "+g).toLowerCase().includes(q));if(!m.length)return[];const box=el("div",null,"ind");m.forEach(i=>{const b=el("button",i.name);b.type="button";b.title=i.about;b.onmouseenter=b.onfocus=()=>$("indHelp").textContent=i.use+": "+i.about;b.onclick=()=>{const s=last.selectionStart??last.value.length,e=last.selectionEnd??s;last.setRangeText(i.use,s,e,"end");last.focus()};box.append(b)});return[el("p",g,"grp"),box]}))};
+ $("find").oninput=inds;inds();
+ $("add").onclick=async()=>{const s={name:$("o_name").value.trim()||"My strategy "+(own.length+1)};RULE.forEach(r=>{const v=$("o_"+r).value.trim();if(v)s[r]=v});RISK.forEach(r=>{const v=+$("o_"+r).value;if(v)s[r]=v});
+  if(APP.strategies.some(x=>x.name===s.name)){$("ownMsg").textContent="That name is taken by a ready-made strategy. Pick another.";return}
+  try{await post("/check",{strategy:s});own=own.filter(o=>o.name!==s.name).concat(s);off.delete(s.name);list();store();$("dStrat").open=true;$("ownMsg").textContent=`Added "${s.name}". Press Run backtest to test it.`}catch(e){$("ownMsg").textContent=e.message}};
+ const post=async(url,body)=>{let r;try{r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})}catch{throw Error("The app isn't responding. Start it again from VS Code with Cmd+Shift+B.")}const j=await r.json();if(!r.ok)throw Error(j.error);return j};
+ $("form").onsubmit=async e=>{e.preventDefault();store();const ss=picked();$("err").textContent="";if(!ss.length){$("err").textContent="Select at least one strategy.";return}
+  $("go").disabled=true;$("busy").textContent=`Testing ${ss.length} strategies. This takes a few seconds per stock.`;$("results").style.opacity=.4;
+  try{const j=await post("/run",{...form(),strategies:ss.map(s=>s.mine?Object.fromEntries(Object.entries(s).filter(([k])=>!["mine","style"].includes(k))):s.name)});if(j.data){DATA=j.data;T=0;S=0;SORT=null;sb.textContent="Save this report";$("results").hidden=false;draw();if(!j.errors.length)$("results").scrollIntoView({behavior:"smooth"})}$("err").textContent=j.errors.join("\n")}catch(x){$("err").textContent=x.message}
+  $("go").disabled=false;$("busy").textContent="";$("results").style.opacity=1};
+ const sb=el("button","Save this report");sb.onclick=async()=>{try{sb.textContent="Saved to "+(await post("/save",{})).folder}catch(e){sb.textContent=e.message}};$("meta").after(sb);list()};
+if(APP)app();if(DATA)draw();else $("results").hidden=true;
+let w;addEventListener("resize",()=>{clearTimeout(w);w=setTimeout(()=>DATA&&draw(),120)});
 </script></body></html>
