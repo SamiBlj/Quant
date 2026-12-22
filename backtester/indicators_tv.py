@@ -120,9 +120,28 @@ def mcginley(x, n=14):
 
 @indicator
 def session_vwap(d):
-    """VWAP that restarts each day (for intraday bars)"""
-    day = d.index.normalize()
+    """VWAP that restarts each session (for intraday bars)"""
+    day = _session(d)
     return (_hlc3(d) * d.volume).groupby(day).cumsum() / _safe(d.volume.groupby(day).cumsum())
+
+
+def _vwap_spread(d):
+    """Volume-weighted standard deviation of price around the session VWAP."""
+    day, vwap_now = _session(d), session_vwap(d)
+    square = (_hlc3(d) ** 2 * d.volume).groupby(day).cumsum() / _safe(d.volume.groupby(day).cumsum())
+    return (square - vwap_now ** 2).clip(lower=0) ** 0.5
+
+
+@indicator
+def vwap_upper(d, k=2):
+    """Upper band: session VWAP plus k standard deviations"""
+    return session_vwap(d) + k * _vwap_spread(d)
+
+
+@indicator
+def vwap_lower(d, k=2):
+    """Lower band: session VWAP minus k standard deviations"""
+    return session_vwap(d) - k * _vwap_spread(d)
 
 
 # ---- trend systems ----
@@ -621,6 +640,97 @@ def pivot_s2(d):
     return pivot(d) - p.high + p.low
 
 
+def _intraday(d):
+    return pd.Series(d.index).diff().median() < pd.Timedelta(hours=20)
+
+
+def _session(d):
+    """Trading day of each intraday bar. Futures and currencies open on Sunday evening,
+    so their day starts at that hour instead of midnight."""
+    idx, day = d.index, d.index.day_of_week
+    sunday = pd.Series(idx.hour[day == 6], index=idx[day == 6].normalize())
+    if len(sunday) and not (day == 5).any():
+        opens = int(sunday.groupby(level=0).first().mode().iloc[0])
+        if opens >= 12:
+            idx = idx + pd.Timedelta(hours=24 - opens)
+    return idx.normalize()
+
+
+def _previous_session(x, d, how):
+    if not _intraday(d):
+        return x.shift()            # one bar is one session (or week, or month)
+    key = _session(d)
+    return x.groupby(key).agg(how).shift().reindex(key).set_axis(d.index)
+
+
+@indicator
+def prev_session_high(d):
+    """High of the previous session (yesterday's high on daily bars)"""
+    return _previous_session(d.high, d, "max")
+
+
+@indicator
+def prev_session_low(d):
+    """Low of the previous session (yesterday's low on daily bars)"""
+    return _previous_session(d.low, d, "min")
+
+
+def _profile(low, high, volume, rows, area):
+    """(point of control, value area high, value area low) of one session."""
+    bottom, top = low.min(), high.max()
+    if not volume.sum() > 0:
+        return np.nan, np.nan, np.nan
+    if top == bottom:
+        return top, top, bottom
+    edge = np.linspace(bottom, top, rows + 1)
+    # Spread each bar's volume evenly over the prices it covered.
+    overlap = np.clip(np.minimum(high[:, None], edge[1:]) - np.maximum(low[:, None], edge[:-1]), 0, None)
+    flat = high == low
+    overlap[flat] = 0
+    overlap[flat, np.clip(np.searchsorted(edge, low[flat], "right") - 1, 0, rows - 1)] = 1
+    at_price = (overlap / overlap.sum(axis=1, keepdims=True) * volume[:, None]).sum(axis=0)
+    a = b = poc = int(at_price.argmax())
+    inside, goal = at_price[poc], area / 100 * at_price.sum()
+    while inside < goal * (1 - 1e-12) and (a > 0 or b < rows - 1):       # grow toward the busier side, two rows at a time
+        above, below = at_price[b + 1:b + 3].sum(), at_price[max(a - 2, 0):a].sum()
+        if b < rows - 1 and (above >= below or a == 0):
+            inside, b = inside + above, min(b + 2, rows - 1)
+        else:
+            inside, a = inside + below, max(a - 2, 0)
+    return (edge[poc] + edge[poc + 1]) / 2, edge[b + 1], edge[a]
+
+
+def _svp(d, rows, area, which):
+    if rows < 2 or not 0 < area <= 100:
+        raise ValueError("rows must be at least 2 and area between 1 and 100")
+    # A daily bar has no detail inside it, so daily bars use the previous month's profile.
+    gap = pd.Series(d.index).diff().median()
+    key = _session(d) if _intraday(d) else d.index.to_period("M" if gap < pd.Timedelta(days=5) else "Y")
+    low, high, volume = (d[k].to_numpy(float) for k in ("low", "high", "volume"))
+    volume = np.nan_to_num(volume)
+    levels = {k: _profile(low[i], high[i], volume[i], int(rows), area)[which]
+              for k, i in pd.Series(np.arange(len(d))).groupby(np.asarray(key)).indices.items()}
+    return pd.Series(levels, dtype=float).sort_index().shift().reindex(np.asarray(key)).set_axis(d.index)
+
+
+@indicator
+def svp_poc(d, rows=100, area=70):
+    """SVP HD point of control: the previous session's most traded price"""
+    return _svp(d, rows, area, 0)
+
+
+@indicator
+def svp_vah(d, rows=100, area=70):
+    """SVP HD value area high of the previous session"""
+    return _svp(d, rows, area, 1)
+
+
+@indicator
+def svp_val(d, rows=100, area=70):
+    """SVP HD value area low of the previous session"""
+    return _svp(d, rows, area, 2)
+
+
 @indicator
 def fractal_high(d, n=2):
     """Latest Williams fractal high, known only n bars after it forms"""
@@ -758,7 +868,7 @@ def tweezer_top(d, tolerance=0.1):
 
 
 GROUPS = {
-    "Moving averages": "sma ema wma smma dema tema hma vwma vwap session_vwap lsma alma kama mcginley",
+    "Moving averages": "sma ema wma smma dema tema hma vwma vwap session_vwap vwap_upper vwap_lower lsma alma kama mcginley",
     "Trend": "supertrend supertrend_up psar ichimoku_conversion ichimoku_base ichimoku_span_a ichimoku_span_b adx "
              "plus_di minus_di aroon_up aroon_down vortex_plus vortex_minus alligator_jaw alligator_teeth alligator_lips "
              "linreg_slope choppiness mass_index",
@@ -768,7 +878,8 @@ GROUPS = {
     "Volatility and channels": "atr stdev zscore bb_upper bb_lower bb_percent bb_width kc_upper kc_lower dc_upper "
                                "dc_lower dc_mid hist_vol rel_volatility chandelier_long chandelier_short",
     "Volume": "obv mfi adl cmf chaikin_osc force_index ease_of_movement pvt volume_osc rvol klinger klinger_signal",
-    "Levels": "pivot pivot_r1 pivot_s1 pivot_r2 pivot_s2 fractal_high fractal_low",
+    "Order flow (crypto)": "delta delta_percent delta_sum cvd big_buy big_sell absorbed_buying absorbed_selling",
+    "Levels": "prev_session_high prev_session_low svp_poc svp_vah svp_val pivot pivot_r1 pivot_s1 pivot_r2 pivot_s2 fractal_high fractal_low",
     "Candle patterns": "doji dragonfly_doji gravestone_doji hammer hanging_man inverted_hammer shooting_star "
                        "bullish_engulfing bearish_engulfing bullish_harami bearish_harami piercing_line dark_cloud_cover "
                        "morning_star evening_star three_white_soldiers three_black_crows marubozu_up marubozu_down "

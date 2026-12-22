@@ -148,10 +148,48 @@ def test_new_candles():
 def test_library_rules_all_work_and_have_unique_names():
     assert len({s["name"] for s in LIBRARY}) == len(LIBRARY)
     for s in LIBRARY:
-        assert any(evaluate(s.get(k), D).any() for k in ("buy", "short")) or "rsi(2) > 90" in s.get("short", "") \
-            or "squeeze" in s["name"] or "oversold" in s["name"], s["name"]
+        assert s.get("buy_at") or any(evaluate(s.get(k), D).any() for k in ("buy", "short")) or "rsi(2) > 90" in s.get("short", "") \
+            or "squeeze" in s["name"] or "oversold" in s["name"] \
+            or s["style"] in ("Order flow", "Scalping (crypto)"), s["name"]
 
 
 def test_unknown_words_still_rejected():
     with pytest.raises(RuleError):
         evaluate("supertrend_upp()", D)
+
+
+def intraday(sessions, start="2024-01-01 09:30"):
+    """sessions: list of lists of (open, high, low, close, volume), hourly bars."""
+    rows, idx = [], []
+    for day, bars in zip(pd.bdate_range(start, periods=len(sessions)), sessions):
+        rows += bars
+        idx += [day + pd.Timedelta(hours=k) for k in range(len(bars))]
+    return pd.DataFrame(rows, columns=["open", "high", "low", "close", "volume"], index=pd.DatetimeIndex(idx), dtype=float)
+
+
+def test_previous_session_levels():
+    d = intraday([[(5, 9, 4, 6, 1), (6, 12, 5, 7, 1)], [(7, 8, 6, 7, 1), (7, 20, 1, 7, 1)], [(7, 7, 7, 7, 1)] * 2])
+    assert I["prev_session_high"](d).tolist()[2:] == [12, 12, 20, 20]
+    assert I["prev_session_low"](d).tolist()[2:] == [4, 4, 1, 1]
+    assert I["prev_session_high"](D).equals(D.high.shift())
+
+
+def test_futures_session_starts_sunday_evening():
+    idx = pd.date_range("2024-01-07 18:00", "2024-01-12 16:00", freq="h")
+    d = pd.DataFrame({k: np.arange(len(idx), dtype=float) + 10 for k in ("open", "high", "low", "close", "volume")}, index=idx)
+    high = I["prev_session_high"](d)
+    assert high[:"2024-01-08 17:00"].isna().all()
+    assert high["2024-01-08 18:00"] == high["2024-01-09 17:00"] == d.high["2024-01-08 17:00"]
+
+
+def test_volume_profile_by_hand():
+    # Prices 0-10 in 10 rows of 1. Volume per row: 10 everywhere, plus 90 at 4-5 and 40 at 5-6.
+    day = [(1, 10, 0, 1, 100), (4, 5, 4, 4, 90), (5, 6, 5, 5, 40)]
+    d = intraday([[(o + 100, h + 100, l + 100, c + 100, v) for o, h, l, c, v in day], [(100, 101, 100, 100, 5)] * 3])
+    get = lambda name: I[name](d, 10, 70).iloc[-1]
+    assert I["svp_poc"](d, 10, 70).iloc[:3].isna().all()
+    assert get("svp_poc") == pytest.approx(104.5)
+    # 100 of 230, goal 161: two rows above hold 60 (vs 20 below) -> 160; next two above tie with below -> 180
+    assert (get("svp_val"), get("svp_vah")) == (pytest.approx(104), pytest.approx(109))
+    d["volume"] = 0.0
+    assert I["svp_poc"](d).isna().all()

@@ -5,6 +5,7 @@ Everything is set in config.toml. Add --library to include the ready-made strate
 """
 import argparse
 import dataclasses
+import re
 import sys
 import tomllib
 import webbrowser
@@ -15,12 +16,13 @@ import pandas as pd
 import my_indicators  # noqa: F401  (registers your own indicators)
 from backtester import conditions, data, engine, report
 from backtester.indicators import INDICATORS
+from backtester.indicators_flow import FLOW
 from backtester.library import LIBRARY
 from backtester.rules import RuleError
 
 GENERAL = {"tickers": [], "start": "2015-01-01", "end": "", "interval": "1d", "train_pct": 70}
 RISK = {"position_pct", "stop_loss_pct", "take_profit_pct", "trailing_stop_pct", "max_hold_bars"}
-INTERVALS = ("5m", "15m", "30m", "1h", "1d", "1wk", "1mo")
+INTERVALS = ("1m", "5m", "15m", "30m", "1h", "1d", "1wk", "1mo")
 
 
 class ConfigError(Exception):
@@ -66,12 +68,14 @@ def check(general, base, strategies):
     for i, st in enumerate(strategies, 1):
         st.setdefault("name", f"Strategy {i}")
         where = f"strategy '{st['name']}'"
-        check_keys(st, {"name", "style", "params", *engine.RULES, *RISK}, where)
+        check_keys(st, {"name", "style", "about", "params", *engine.RULES, *engine.LEVELS, *RISK}, where)
         if st["name"] in names:
             raise ConfigError(f"Two strategies are called '{st['name']}'")
         names.add(st["name"])
-        if not (st.get("buy") or st.get("short")):
-            raise ConfigError(f"{where} needs a buy or short rule")
+        if not (st.get("buy") or st.get("short") or st.get("buy_at")):
+            raise ConfigError(f"{where} needs a buy rule, a buy_at price or a short rule")
+        if st.get("short") and (st.get("buy_at") or st.get("sell_at")):
+            raise ConfigError(f"{where}: buy_at and sell_at can't be combined with short")
         risk = {k: v for k, v in st.items() if k in RISK}
         st["settings"] = make_settings({**base, **risk}, where)
     return general, strategies
@@ -112,29 +116,50 @@ def load_config(args):
     return general, make_settings(base, "[settings]"), strategies, cfg.get("data", [])
 
 
+def uses_flow(strategy):
+    text = " ".join(str(strategy.get(k) or "") for k in (*engine.RULES, *engine.LEVELS)).lower()
+    return strategy.get("style") == "Scalping (crypto)" or any(re.search(rf"\b{name}\s*\(", text) for name in FLOW)
+
+
 def run_all(general, base, strategies, sources):
-    """Test every strategy on every ticker. Returns (results, error messages)."""
+    """Test every strategy on every ticker. Returns (results, errors, notes)."""
+    notes = []
     symbol = data.symbol_loader(general["start"], general["end"], general["interval"])
     results, errors = [], []
-    for ticker in general["tickers"]:
-        ticker = ticker if ticker.lower().endswith(".csv") else ticker.upper()
+    for typed in general["tickers"]:
+        ticker, note = data.resolve(typed)
+        notes += [note] if note else []
+        if any(ticker == r[0] for r in results):
+            continue
         try:
-            d = data.load_prices(ticker, general["start"], general["end"], general["interval"])
+            begin, note = data.limit_start(general["start"], general["interval"], ticker)
+            notes += [note] if note and note not in notes else []
+            d = data.load_prices(ticker, begin, general["end"], general["interval"])
             d = data.add_extra(d, ticker, sources)
-            start = int(d.index.searchsorted(pd.Timestamp(general["start"])))
+            if not d["volume"].sum() > 0:
+                notes.append(f"{ticker}: there is no volume data, so volume strategies (including SVP HD) make no trades.")
+            start = int(d.index.searchsorted(pd.Timestamp(begin)))
             split = start + int((len(d) - start) * general["train_pct"] / 100)
-            runs = []
+            runs, skipped = [], []
+            has_flow = "buy_volume" in d or "delta" in d
             for st in strategies:
+                if not has_flow and uses_flow(st):
+                    skipped.append(st["name"])
+                    continue
                 r = engine.run_strategy(d, st, st["settings"], start, symbol, general["train_pct"])
-                r["rules"] = {k: v for k, v in st.items() if k in (*engine.RULES, *RISK) and v}
+                r["rules"] = {k: v for k, v in st.items() if k in (*engine.RULES, *engine.LEVELS, *RISK) and v}
                 r["style"] = st.get("style", "Your strategies")
                 runs.append(r)
+            if skipped:
+                notes.append(f"{ticker}: skipped {', '.join(skipped)} (no order flow data; try BTCUSD).")
+            if not runs:
+                continue
             hold = engine.buy_and_hold(d, base, start)
             cases = conditions.analyze(d, start, split, runs, hold, base.cash)
             results.append((ticker, d, start, runs, hold, cases))
         except (data.DataError, RuleError) as e:
-            errors.append(f"{ticker}: {e}")
-    return results, errors
+            errors.append(f"{typed}: {e}")
+    return results, errors, notes
 
 
 def describe(general, base):
@@ -167,7 +192,9 @@ def main():
         print(f"Config problem: {e}")
         return 1
 
-    results, errors = run_all(general, base, strategies, sources)
+    results, errors, notes = run_all(general, base, strategies, sources)
+    for n in notes:
+        print(n)
     for r in results:
         report.print_summary(*r)
     for e in errors:

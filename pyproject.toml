@@ -3,7 +3,12 @@ name = "stock-backtester"
 version = "1.0.0"
 description = "Backtest indicator strategies on any stock"
 requires-python = ">=3.12"
-dependencies = ["numpy", "pandas>=2.2", "yfinance"]
+dependencies = [
+    "numpy",
+    "pandas>=2.2",
+    "requests>=2.34.2",
+    "yfinance",
+]
 
 [dependency-groups]
 dev = ["pytest"]

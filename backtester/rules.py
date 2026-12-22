@@ -8,6 +8,7 @@ import difflib
 import inspect
 import operator as op
 
+import numpy as np
 import pandas as pd
 
 from .indicators import INDICATORS, _tri
@@ -132,3 +133,34 @@ def peeks_ahead(rule, d, params, symbol, full):
         if k > 2 and not evaluate(rule, d.iloc[:k], params, symbol).equals(full.iloc[:k]):
             return True
     return False
+
+
+def level(rule, d, params=None, symbol=None):
+    """Price for a buy_at / sell_at order. It has to be known before the bar trades."""
+    if not rule:
+        return None
+    params = {k.lower(): v for k, v in (params or {}).items()}
+    earlier = (lambda index, ticker: symbol(index, ticker).shift()) if symbol else None
+
+    def run(data):
+        try:
+            v = _Evaluator(data, params, earlier).visit(ast.parse(rule.strip(), mode="eval").body)
+        except SyntaxError as e:
+            raise RuleError(f"Can't read the price \"{rule}\": {e.msg}") from e
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            v = pd.Series(float(v), index=data.index)
+        if not isinstance(v, pd.Series) or str(v.dtype) in ("bool", "boolean"):
+            raise RuleError(f"\"{rule}\" must be a price, such as prev_session_high()")
+        return v.astype(float)
+
+    out = run(d)
+    # Give a few bars a wildly different outcome after the open. If the level moves, it relied on the bar itself.
+    for k in np.unique(np.linspace(len(d) * 0.3, len(d) - 1, 6).astype(int)):
+        cut = d.iloc[:k + 1].astype({c: float for c in ("high", "low", "close", "volume")})
+        for c, factor in (("high", 10), ("low", 0.1), ("close", 7)):
+            cut.iloc[-1, cut.columns.get_loc(c)] = cut["open"].iloc[-1] * factor
+        cut.iloc[-1, cut.columns.get_loc("volume")] = cut["volume"].iloc[-1] * 10 + 1
+        if not np.isclose(run(cut).iloc[-1], out.iloc[k], equal_nan=True):
+            raise RuleError(f"\"{rule}\" isn't known until the bar closes, so an order can't wait there. "
+                            f"Use the earlier value: prev({rule})")
+    return out

@@ -4,6 +4,10 @@ Timing: a rule is checked at a bar's close and the order fills at the NEXT bar's
 open, so no trade uses information it could not have had. Stops and targets fill
 during the bar, or at the open if the price gaps past them. If a stop and a
 target are both touched in the same bar, the stop is assumed to come first.
+
+buy_at and sell_at are orders waiting at a price: they fill at that price when it is
+touched, or at the open if the bar opens past it. If one bar touches both, the
+strategy is assumed to buy first and then sell, which is the worse outcome.
 """
 import itertools
 import math
@@ -12,9 +16,10 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .rules import RuleError, evaluate, peeks_ahead
+from .rules import RuleError, evaluate, level, peeks_ahead
 
 RULES = ("buy", "sell", "short", "cover")
+LEVELS = ("buy_at", "sell_at")
 MAX_COMBOS = 500
 
 
@@ -35,6 +40,7 @@ def simulate(d, signals, s, start=0, end=None):
     """Trade d[start:end]. Returns (equity series, list of trades)."""
     o, h, l, c = (d[k].to_numpy(float) for k in ("open", "high", "low", "close"))
     buy, sell, short, cover = (np.asarray(signals[k], bool) for k in RULES)
+    buy_at, sell_at = (None if signals.get(k) is None else np.asarray(signals[k], float) for k in LEVELS)
     end = len(d) if end is None else end
     slip, comm = s.slippage_pct / 100, s.commission_pct / 100
     cash, pos = float(s.cash), 0.0
@@ -48,7 +54,19 @@ def simulate(d, signals, s, start=0, end=None):
         trades.append(t)
         pos, t = 0.0, None
 
+    def open_trade(i, side, price):
+        nonlocal cash, pos, t
+        budget = cash * s.position_pct / 100 - s.commission_flat
+        if budget <= 0:
+            return
+        fill = price * (1 + side * slip)
+        shares = budget / (fill * (1 + comm))
+        t = dict(side=side, entry_i=i, entry=fill, shares=shares, cash_before=cash, best=fill)
+        pos = side * shares
+        cash -= pos * fill + shares * fill * comm + s.commission_flat
+
     for i in range(start, end):
+        during = None       # price of an entry made during this bar rather than at its open
         # 1. At the open: act on the previous bar's signals.
         if i > 0:
             p = i - 1
@@ -61,14 +79,12 @@ def simulate(d, signals, s, start=0, end=None):
             if not pos:
                 go_long = buy[p] and not sell[p] and not short[p]
                 go_short = short[p] and not cover[p] and not buy[p]
-                budget = cash * s.position_pct / 100 - s.commission_flat
-                if (go_long or go_short) and budget > 0:
-                    side = 1 if go_long else -1
-                    fill = o[i] * (1 + side * slip)
-                    shares = budget / (fill * (1 + comm))
-                    t = dict(side=side, entry_i=i, entry=fill, shares=shares, cash_before=cash, best=fill)
-                    pos = side * shares
-                    cash -= pos * fill + shares * fill * comm + s.commission_flat
+                if go_long or go_short:
+                    open_trade(i, 1 if go_long else -1, o[i])
+            if not pos and buy_at is not None and h[i] >= buy_at[i] and not sell[p]:
+                if o[i] < buy_at[i]:
+                    during = buy_at[i]
+                open_trade(i, 1, max(o[i], buy_at[i]))
         # 2. During the bar: stops and targets. Working in "side" terms covers longs and shorts.
         if pos:
             side, e = t["side"], t["entry"]
@@ -77,15 +93,17 @@ def simulate(d, signals, s, start=0, end=None):
                 stops.append((e * (1 - side * s.stop_loss_pct / 100), "stop loss"))
             if s.trailing_stop_pct:
                 stops.append((t["best"] * (1 - side * s.trailing_stop_pct / 100), "trailing stop"))
+            if side > 0 and sell_at is not None and not np.isnan(sell_at[i]):
+                stops.append((sell_at[i], "sell price"))
             stop, why = max(stops, key=lambda v: side * v[0]) if stops else (None, "")
             target = e * (1 + side * s.take_profit_pct / 100) if s.take_profit_pct else None
             worst, best = (l[i], h[i]) if side > 0 else (h[i], l[i])
-            if stop is not None and side * o[i] <= side * stop:
+            if during is None and stop is not None and side * o[i] <= side * stop:
                 close_trade(i, o[i], why)
-            elif target is not None and side * o[i] >= side * target:
+            elif during is None and target is not None and side * o[i] >= side * target:
                 close_trade(i, o[i], "target")
             elif stop is not None and side * worst <= side * stop:
-                close_trade(i, stop, why)
+                close_trade(i, stop if during is None else min(stop, during), why)
             elif target is not None and side * best >= side * target:
                 close_trade(i, target, "target")
             else:
@@ -148,7 +166,8 @@ def run_strategy(d, strat, s, start, symbol, train_pct=70):
     """Backtest one strategy. If params contain lists, pick values on the first
     part of the period and check them on the part they never saw."""
     def signals(params):
-        return {k: evaluate(strat.get(k), d, params, symbol) for k in RULES}
+        return {**{k: evaluate(strat.get(k), d, params, symbol) for k in RULES},
+                **{k: level(strat.get(k), d, params, symbol) for k in LEVELS}}
 
     combos = _combos(strat.get("params", {}))
     end, tuning, params = len(d), None, combos[0]
@@ -177,7 +196,7 @@ def run_strategy(d, strat, s, start, symbol, train_pct=70):
                             "Check any indicator you wrote yourself.")
     if m["trades"] < 30:
         warnings.append(f"Only {m['trades']} completed trades. Under about 30, luck can easily explain the result.")
-    last = {k: bool(v.iloc[-1]) for k, v in sig.items()}
+    last = {k: bool(sig[k].iloc[-1]) for k in RULES}
     held = trades[-1]["side"] if trades and trades[-1]["exit_i"] is None else 0
     return dict(name=strat["name"], params=params, equity=equity, trades=trades, metrics=m,
                 tuning=tuning, warnings=warnings, status=_status(held, last))

@@ -15,13 +15,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pandas as pd
 
 import backtest
-from backtester import engine, report
+from backtester import data, engine, flow, report, scalp
 from backtester.indicators import INDICATORS
 from backtester.indicators_tv import GROUPS
 from backtester.library import LIBRARY
-from backtester.rules import RuleError, evaluate
+from backtester.rules import RuleError, evaluate, level
 
-INTERVAL_NAMES = {"5m": "5 minutes", "15m": "15 minutes", "30m": "30 minutes", "1h": "1 hour",
+INTERVAL_NAMES = {"1m": "1 minute", "5m": "5 minutes", "15m": "15 minutes", "30m": "30 minutes", "1h": "1 hour",
                   "1d": "1 day", "1wk": "1 week", "1mo": "1 month"}
 ACCOUNT = ("cash", "position_pct", "slippage_pct", "commission_pct", "commission_flat")
 MAX_BODY = 1_000_000
@@ -68,7 +68,7 @@ class Backend:
         defaults |= {k: self.general[k] for k in ("start", "end", "interval")}
         defaults["tickers"] = " ".join(self.general["tickers"])
         order = {"From config.toml": 0}
-        return {"defaults": defaults, "intervals": list(INTERVAL_NAMES.items()), "indicators": indicator_list(),
+        return {"defaults": defaults, "intervals": list(INTERVAL_NAMES.items()), "indicators": indicator_list(), "coins": data.COINS,
                 "strategies": sorted(self.strategies.values(), key=lambda s: order.get(s["style"], 1))}
 
     def run(self, req):
@@ -85,22 +85,51 @@ class Backend:
         # Account-level values from the page apply unless a strategy sets its own.
         general, strategies = backtest.check(general, dataclasses.asdict(base), chosen)
         with self.lock:
-            results, errors = backtest.run_all(general, base, strategies, self.sources)
+            results, errors, notes = backtest.run_all(general, base, strategies, self.sources)
             if results:
                 self.latest = (results, backtest.describe(general, base))
-            return {"data": report.payload(*self.latest) if results else None, "errors": errors}
+            return {"data": report.payload(*self.latest) if results else None, "errors": errors, "notes": notes}
 
     def check_strategy(self, req):
         """Catch typos in a new strategy straight away, using made-up prices."""
         _, [st] = backtest.check({**self.general, "tickers": ["X"]}, {}, [req["strategy"]])
         price = pd.Series(range(100, 400), index=pd.bdate_range("2024-01-01", periods=300), dtype=float)
         d = pd.DataFrame({k: price for k in ("open", "high", "low", "close", "volume")})
+        d["buy_volume"] = d.volume / 2
         for src in self.sources:        # your own data columns are allowed names too
-            for c in backtest.data.read_columns(src):
+            for c in data.read_columns(src):
                 d[c] = 1.0
+        other = lambda index, ticker: price.reindex(index)  # noqa: E731
         for rule in engine.RULES:
-            evaluate(st.get(rule), d, st.get("params"), lambda index, ticker: price)
+            evaluate(st.get(rule), d, st.get("params"), other)
+        for rule in engine.LEVELS:
+            level(st.get(rule), d, st.get("params"), other)
         return {"ok": True}
+
+    def _crypto(self, req):
+        symbol, interval = f"{req['coin']}USDT", req["interval"]
+        percent, cost = float(req["percent"]), float(req["cost"])
+        if req["coin"] not in data.COINS or interval not in ("1m", "5m", "15m", "1h"):
+            raise backtest.ConfigError("Unknown coin or bar size")
+        if not 90 <= percent < 100 or not 0 <= cost <= 2:
+            raise backtest.ConfigError("Cost per side must be between 0 and 2 percent")
+        start, _ = data.limit_start("2017-01-01", interval, symbol)
+        with self.lock:
+            d = data.load_prices(symbol, start, "", interval)
+        return symbol, d, int(d.index.searchsorted(pd.Timestamp(start))), percent, cost
+
+    def flow(self, req):
+        """The scalping page: live readings, order book, big buys and sells."""
+        symbol, d, start, percent, cost = self._crypto(req)
+        show = min(max(int(req["show"]), 100), 3000)
+        out = flow.view(d, percent, start, show)
+        first = len(d) - len(out["close"])
+        vwap = scalp.session_vwap(d).iloc[first:]
+        return report._clean({**out, "vwap": vwap.tolist(), "now": scalp.now(d, cost), "book": scalp.order_book(symbol)})
+
+    def scalp(self, req):
+        _, d, start, _, cost = self._crypto(req)
+        return report._clean(scalp.test(d, start, cost))
 
     def save(self, _):
         if not self.latest:
@@ -109,7 +138,8 @@ class Backend:
 
 
 def make_handler(backend, hosts):
-    routes = {"/run": backend.run, "/check": backend.check_strategy, "/save": backend.save}
+    routes = {"/run": backend.run, "/check": backend.check_strategy, "/save": backend.save,
+              "/flow": backend.flow, "/scalp": backend.scalp}
 
     class Handler(BaseHTTPRequestHandler):
         def reply(self, status, body, kind):
@@ -143,7 +173,7 @@ def make_handler(backend, hosts):
                 return self.reply(400, '{"error": "Bad request"}', "application/json")
             try:
                 status, out = 200, routes[self.path](json.loads(self.rfile.read(size)))
-            except (backtest.ConfigError, backtest.data.DataError, RuleError) as e:
+            except (backtest.ConfigError, data.DataError, RuleError) as e:
                 status, out = 400, {"error": str(e)}
             except Exception as e:
                 traceback.print_exc()

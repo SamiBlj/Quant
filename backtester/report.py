@@ -1,5 +1,6 @@
 """Builds the HTML report, CSV files and terminal summary."""
 import json
+import math
 import re
 from datetime import datetime
 from pathlib import Path
@@ -9,6 +10,8 @@ import pandas as pd
 
 from .indicators import adx, atr, rsi, sma
 
+MAX_POINTS = 4000
+FLOW_VIEW = Path(__file__).with_name("flow_view.html")
 TEMPLATE = Path(__file__).with_name("report_template.html")
 
 
@@ -46,10 +49,11 @@ def _dates(index):
     return list(index.strftime(fmt))
 
 
-def _trade_rows(d, trades):
+def _trade_rows(d, trades, start, step):
     names = _dates(d.index)
     return [{
         "side": "Long" if t["side"] > 0 else "Short",
+        "a": (t["entry_i"] - start) // step, "b": None if t["exit_i"] is None else (t["exit_i"] - start) // step,
         "entry_date": names[t["entry_i"]], "entry": _num(t["entry"]),
         "exit_date": names[t["exit_i"]] if t["exit_i"] is not None else None, "exit": _num(t["exit"]),
         "shares": _num(t["shares"]), "pnl": _num(t["pnl"], 2),
@@ -74,14 +78,16 @@ def payload(results, settings_text):
     """Everything the page needs, as plain JSON-ready data."""
     out = {"settings": settings_text, "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "tickers": []}
     for ticker, d, start, runs, hold, cases in results:
-        view = d.iloc[start:]
+        # Long intraday runs are thinned for drawing; every number is worked out on all bars.
+        step = math.ceil((len(d) - start) / MAX_POINTS)
+        view = d.iloc[start::step]
         entry = {"ticker": ticker, "dates": _dates(view.index), "close": [_num(v) for v in view.close],
-                 "snapshot": snapshot(d), "cases": _clean(cases), "runs": []}
+                 "snapshot": snapshot(d), "cases": _clean({**cases, "split": cases["split"] // step}), "runs": []}
         for r in [*runs, hold]:
-            tuning = r["tuning"] and {**r["tuning"], "split": r["tuning"]["split"] - start}
+            tuning = r["tuning"] and {**r["tuning"], "split": (r["tuning"]["split"] - start) // step}
             entry["runs"].append({
                 "name": r["name"], "style": r.get("style", ""), "params": r["params"], "metrics": _clean(r["metrics"]),
-                "equity": [_num(v, 2) for v in r["equity"]], "trades": _trade_rows(d, r["trades"]),
+                "equity": [_num(v, 2) for v in r["equity"].iloc[::step]], "trades": _trade_rows(d, r["trades"], start, step),
                 "tuning": _clean(tuning), "warnings": r["warnings"], "status": r["status"], "rules": r.get("rules", {})})
         out["tickers"].append(entry)
     return out
@@ -92,6 +98,8 @@ def page(data=None, app=None):
     def js(v):
         return json.dumps(v, allow_nan=False).replace("<", "\\u003c")
     html = TEMPLATE.read_text(encoding="utf-8")
+    view, code = FLOW_VIEW.read_text(encoding="utf-8").split("<script>", 1) if app else ("", "")
+    html = html.replace("<!--FLOWHTML-->", view).replace("<!--FLOWJS-->", "<script>" + code if app else "")
     return html.replace("/*DATA*/null", js(data)).replace("/*APP*/null", js(app))
 
 

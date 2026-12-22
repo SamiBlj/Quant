@@ -6,7 +6,7 @@ import app
 import backtest
 from backtester import data, engine
 from backtester.indicators import INDICATORS, indicator
-from backtester.rules import RuleError, evaluate, peeks_ahead
+from backtester.rules import RuleError, evaluate, level, peeks_ahead
 
 
 def frame(rows, start="2024-01-01"):
@@ -26,6 +26,7 @@ def random_prices(n=600, seed=1):
     o = c * np.exp(r.normal(0, 0.01, n))
     d = frame(np.c_[o, np.maximum(o, c) * 1.01, np.minimum(o, c) * 0.99, c])
     d["volume"] = r.integers(1000, 9000, n).astype(float)
+    d["buy_volume"] = (d.volume * r.uniform(0.2, 0.8, n)).round()
     return d
 
 
@@ -213,3 +214,67 @@ def test_own_csv_end_to_end(tmp_path, monkeypatch, capsys):
     assert "</script>x" not in html and "/*DATA*/" not in html
     (tmp_path / "config.toml").write_text('[settings]\ntickrs=["A"]\n')
     assert backtest.main() == 1 and "tickrs" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("typed,yahoo", [
+    ("xauusd", "GC=F"), ("OANDA:XAUUSD", "GC=F"), ("XAU/USD", "GC=F"), ("EURUSD", "EURUSD=X"), ("BTCUSDT", "BTCUSDT"), ("BTC/USD", "BTCUSDT"), ("BTC-USD", "BTC-USD"),
+    ("NASDAQ:AAPL", "AAPL"), ("SPX", "^GSPC"), ("brk.b", "BRK-B"), ("aapl", "AAPL"), ("MC.PA", "MC.PA"),
+    ("GC=F", "GC=F"), ("my_data/Gold.csv", "my_data/Gold.csv"),
+])
+def test_common_names_become_yahoo_symbols(typed, yahoo):
+    assert data.resolve(typed)[0] == yahoo
+
+
+def test_short_bars_start_where_yahoo_has_data():
+    start, note = data.limit_start("2015-01-01", "15m")
+    assert (pd.Timestamp.now() - pd.Timestamp(start)).days <= 60 and "60 days" in note
+    assert data.limit_start("2015-01-01", "1d") == ("2015-01-01", None)
+
+
+def at_levels(rows, buy_at, sell_at, **risk):
+    d = frame(rows)
+    signals = {**sig(len(d)), "buy_at": np.full(len(d), buy_at, float), "sell_at": np.full(len(d), sell_at, float)}
+    return engine.simulate(d, signals, engine.Settings(cash=1000, slippage_pct=0, **risk))[1]
+
+
+def test_orders_waiting_at_a_price():
+    quiet = (100, 101, 99, 100)
+    [t] = at_levels([quiet, (100, 112, 100, 111), (111, 112, 88, 95)], 110, 90)
+    assert (t["entry_i"], t["entry"], t["exit_i"], t["exit"]) == (1, 110, 2, 90)
+    [t] = at_levels([quiet, (115, 116, 114, 115), (80, 85, 79, 84)], 110, 90)      # gaps: worse fills at the open
+    assert (t["entry"], t["exit"]) == (115, 80)
+    [t] = at_levels([quiet, (100, 112, 88, 111)], 110, 90)                         # both in one bar: assume the loss
+    assert (t["entry"], t["exit"], t["pnl"] < 0) == (110, 90, True)
+    [t] = at_levels([quiet, (100, 112, 99, 111)], 110, 120)                        # sell price above entry is no free profit
+    assert t["exit"] == 110
+    [t] = at_levels([quiet, (100, 125, 100, 124)], 110, 90, take_profit_pct=10)
+    assert t["exit"] == pytest.approx(121)
+
+
+def test_previous_high_low_strategy_against_plain_loop():
+    d = random_prices(400, 9)
+    st = {"name": "x", "buy_at": "prev_session_high()", "sell_at": "prev_session_low()"}
+    r = engine.run_strategy(d, st, engine.Settings(cash=1000, slippage_pct=0), 1, None)
+    o, h, l, c = (d[k].to_numpy() for k in ("open", "high", "low", "close"))
+    cash, shares = 1000.0, 0.0
+    for i in range(1, len(d)):
+        if shares and o[i] <= l[i - 1]:
+            cash, shares = shares * o[i], 0
+        elif shares and l[i] <= l[i - 1]:
+            cash, shares = shares * l[i - 1], 0
+        elif not shares and h[i] >= h[i - 1]:
+            shares = cash / max(o[i], h[i - 1])
+            if l[i] <= l[i - 1]:
+                cash, shares = shares * l[i - 1], 0
+    assert r["equity"].iloc[-1] == pytest.approx(shares * c[-1] if shares else cash)
+    assert r["metrics"]["trades"] > 20
+
+
+def test_order_price_must_be_known_beforehand():
+    d = random_prices(200)
+    for bad in ("high", "sma(20)", "highest(high, 5)"):
+        with pytest.raises(RuleError, match="prev"):
+            level(bad, d)
+        assert level(f"prev({bad})", d).notna().any()
+    with pytest.raises(RuleError, match="must be a price"):
+        level("close > 5", d)

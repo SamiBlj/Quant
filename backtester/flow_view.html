@@ -1,0 +1,57 @@
+<div id="flowPage" hidden>
+<section class="card"><form id="ff"><div class="row">
+<label>Coin<select id="w_coin"></select></label>
+<label>Bars<select id="w_interval"><option value="1m">1 minute</option><option value="5m">5 minutes</option><option value="15m">15 minutes</option><option value="1h">1 hour</option></select></label>
+<label>Show<select id="w_show"><option value="300">Last 300 bars</option><option value="1000">Last 1,000 bars</option><option value="3000">Last 3,000 bars</option></select></label>
+<label>Count as big<select id="w_percent"><option value="99.5">Biggest 1 in 200 bars</option><option value="99">Biggest 1 in 100 bars</option><option value="98">Biggest 1 in 50 bars</option></select></label>
+<label>Your cost per side %<input id="w_cost" type="number" min="0" max="2" step="any" style="width:130px"></label>
+<button class="go" id="w_go">Update</button><label class="check" style="padding-bottom:9px"><input type="checkbox" id="w_auto">Update every 30 seconds</label></div>
+<p class="sub">Cost per side is your exchange fee plus slippage. Binance's standard spot fee has been about 0.1%; enter your own rate.</p>
+<p class="msg" id="w_err" role="alert" style="margin:0"></p><p class="sub" id="w_busy" role="status"></p></form></section>
+<div id="w_out" hidden>
+<section class="card"><h2 id="w_nowT"></h2><p class="sub" id="w_nowP"></p><dl id="w_now"></dl><p id="w_cost_note" class="msg"></p></section>
+<section class="card"><h2>Price, VWAP and big orders</h2><p class="sub">Each triangle is a bar with unusually large net buying or selling. An outlined triangle was absorbed: price closed the other way. Dashed lines are nearby levels.</p><div class="legend" id="w_lg"></div><div class="plot" id="w_c1"></div></section>
+<section class="card"><h2>Cumulative delta (CVD)</h2><p class="sub">Aggressive buying minus aggressive selling, in coins, added up from the left edge. If price rises while this falls, buyers aren't behind the move.</p><div class="plot" id="w_c2"></div></section>
+<section class="card"><h2>Levels to watch</h2><p class="sub">Yesterday, today and VWAP restart at midnight UTC. Value area and point of control come from yesterday's volume profile.</p><div class="scroll"><table id="w_levels"></table></div></section>
+<section class="card"><h2>Order book right now</h2><p class="sub" id="w_bookP"></p><div class="scroll"><table id="w_book"></table></div></section>
+<section class="card"><h2>Latest big buys and sells</h2><p class="sub" id="w_evP"></p><div class="scroll" style="max-height:420px;overflow:auto"><table id="w_ev"></table></div></section>
+<section class="card"><h2>Do big orders start or stop trends?</h2><p class="sub" id="w_stP"></p><div class="scroll"><table id="w_st"></table></div></section>
+<section class="card"><h2>Scalping strategies, before and after costs</h2><p class="sub" id="w_scP">Testing…</p><div class="scroll"><table id="w_sc"></table></div></section>
+<p class="sub" style="margin-top:20px">Big orders are measured per bar, so one can be a single large trader or many small ones. Past results don't predict future ones.</p>
+</div></div>
+<script>
+if(APP){(()=>{
+ const F=["coin","interval","show","percent","cost"],KEY="scalping",w=k=>$("w_"+k);let D=null,SC=null,busy=false,scKey="";
+ APP.coins.forEach(c=>w("coin").append(el("option",c)));
+ const saved=(()=>{try{return JSON.parse(localStorage.getItem(KEY))||{}}catch{return{}}})();Object.entries({coin:"BTC",interval:"5m",show:"300",percent:"99",cost:"0.1",...saved}).forEach(([k,v])=>{if(F.includes(k))w(k).value=v});
+ const ask=async(url,b)=>{let r;try{r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)})}catch{throw Error("The app isn't responding. Start it again from VS Code with Cmd+Shift+B.")}const j=await r.json();if(!r.ok)throw Error(j.error);return j};
+ const price=v=>v==null?"–":n(v,v>=1000?0:v>=10?2:4),money=v=>v>=1e6?"$"+n(v/1e6,1)+"M":"$"+n(v/1e3,0)+"K",when=t=>new Date(t).toLocaleString([],{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}),sg=(v,d=1)=>(v>0?"+":"")+n(v,d);
+ const left=(id,k)=>$(id).querySelectorAll(k).forEach(x=>x.classList.add("wrap"));
+ function show(){if(!D||$("flowPage").hidden)return;const x=D.now,c=D.coin,live=D.book?.mid??x.price,cost=x.round_trip;
+  w("nowT").textContent=`${c} at $${price(live)}`;w("nowP").textContent=`${D.book?"Live price. ":""}Order flow is up to the last finished bar, ${when(D.times.at(-1))} your time.`;
+  const vw=x.levels.find(l=>l[0]==="VWAP")?.[1],tile=(k,v,s)=>{const d=el("div");d.append(el("dt",k),el("dd",v),el("dt",s));return d};
+  w("now").replaceChildren(tile("Last 20 bars",x.buyers20==null?"–":x.buyers20>=50?n(x.buyers20,0)+"% buyers":n(100-x.buyers20,0)+"% sellers","share of aggressive volume"),tile("Net flow, last 20 bars",`${sg(x.delta20)} ${c}`,"buying minus selling"),tile("Price vs VWAP",vw?sg(100*(live/vw-1),2)+"%":"–",vw?live>vw?"above today's average":"below today's average":""),tile("Volume, last bar",x.rvol==null?"–":n(x.rvol,1)+"×","compared with normal"),tile("Typical bar range",n(x.range,2)+"%","average high to low"));
+  w("cost_note").textContent=`Getting in and out costs you about ${n(cost,2)}%, or ${n(cost/x.range,1)} typical bars of movement. Bars are widest around ${x.hours.map(h=>new Date(Date.UTC(2026,0,1,h[0])-new Date().getTimezoneOffset()*6e4).getUTCHours()+":"+String((((-new Date().getTimezoneOffset())%60)+60)%60).padStart(2,"0")).join(", ")} your time.`;
+  legend("w_lg",[["var(--ink2)","Price"],["var(--strat)","VWAP"],["var(--in)","Big buying","▲"],["var(--out)","Big selling","▼"]]);const dates=D.times.map(when);
+  chart("w_c1",dates,[{n:"Price",c:"var(--ink2)",v:D.close},{n:"VWAP",c:"var(--strat)",v:D.vwap}],v=>price(v),{h:380,label:"Price with big buys and sells",levels:x.levels.filter(l=>!l[0].startsWith("VWAP")),marks:D.events.map(e=>({i:e.i,v:e.price,up:e.buy,hollow:e.absorbed,t:`${e.buy?"Big buying":"Big selling"}: ${n(e.size)} ${c}, ${e.kind.toLowerCase()}`}))});
+  chart("w_c2",dates,[{n:"CVD",c:"var(--strat)",v:D.cvd}],(v,tip)=>n(v,0)+(tip?" "+c:""),{h:200,label:"Cumulative delta"});
+  const lv=[...x.levels];lv.splice(lv.findIndex(l=>l[1]<live)<0?lv.length:lv.findIndex(l=>l[1]<live),0,["Price now",live]);table(w("levels"),["Level","Price","Distance"],lv.map(l=>[l[0],price(l[1]),l[0]==="Price now"?"":sg(100*(l[1]/live-1),2)+"%"]),lv.findIndex(l=>l[0]==="Price now"));
+  const b=D.book;w("bookP").textContent=b?`Orders waiting within ${n(b.reach,2)}% of the price. They can be cancelled at any moment, so treat them as a hint. The app can't backtest this: no history is available.`:"The live order book isn't available right now.";
+  if(b)table(w("book"),["Side","Waiting nearby","Share","Heaviest price","Amount there"],[["Buyers",b.buy,b.buy_wall],["Sellers",b.sell,b.sell_wall]].map(([k,v,q])=>[k,n(v)+" "+c,n(100*v/(b.buy+b.sell),0)+"%",price(q.price),n(q.size)+" "+c]));else w("book").replaceChildren();
+  w("evP").textContent=`${D.events.length} in the bars shown above. "What happened" is which came first in the next ${D.horizon} bars: a clear move one way or the other.`;
+  table(w("ev"),["Your time","Order","Type","Net size","Value","Times normal","Price","What happened"],D.events.toReversed().map(e=>[when(D.times[e.i]),(e.buy?"▲ Buying":"▼ Selling"),e.kind,n(e.size)+" "+c,money(e.value),e.times==null?"–":n(e.times,0)+"×",price(e.price),e.said]));
+  w("stP").textContent=`All ${D.total} big orders since ${new Date(D.since).toLocaleDateString()}. "Worked" means price moved the expected way first. "Usual" is how often ordinary bars in the same situation did the same. Only a clear gap between the two means the big order mattered.`;
+  const exp={starter:"starts a move its way",pusher:"trend carries on",stopper:"trend turns",absorbed:"price turns against it"};
+  table(w("st"),["Big order","Expected","Verdict","Worked","Usual","Cases"],D.rows.map(r=>{const q=el("div");q.append(el("div",r.name+(r.side>0?": buying":": selling")),el("small",r.about));return[q,exp[{"Trend starter":"starter","Trend pusher":"pusher","Trend stopper":"stopper",Absorbed:"absorbed"}[r.name]],r.verdict,r.rate==null?"–":n(r.rate,0)+"%",r.usual==null?"–":n(r.usual,0)+"%",r.count]}));left("w_st","td:nth-child(-n+3)");scalps()}
+ function scalps(){if(!SC)return;w("scP").textContent=`Tested on every bar since ${new Date(SC.from).toLocaleDateString()}, trading both up and down with the whole account. Simply holding returned ${pct(SC.hold)}. "Works if cost is under" is the highest cost per side at which the average trade still breaks even. "Later part" starts ${new Date(SC.split).toLocaleDateString()}.`;
+  table(w("sc"),["Strategy","Verdict","Before costs","After costs","Later part, after costs","Average trade before costs","Works if cost is under","Win rate after costs","Trades per day"],SC.rows.map(r=>{const q=el("div");q.append(el("div",r.name),el("small",r.about));q.title=Object.entries(r.rules).map(([k,v])=>k.replaceAll("_"," ")+": "+v).join("\n");return[q,r.verdict,pct(r.free),pct(r.paid),pct(r.late),r.gross_each==null?"–":sg(r.gross_each,3)+"%",r.break_even==null?"Never":n(r.break_even,3)+"%",r.win_rate==null?"–":n(r.win_rate,0)+"%",n(r.per_day)]}));left("w_sc","td:nth-child(-n+2)")}
+ async function load(){if(busy)return;busy=true;w("go").disabled=true;w("err").textContent="";const q=Object.fromEntries(F.map(k=>[k,w(k).value]));try{localStorage.setItem(KEY,JSON.stringify(q))}catch{}
+  if(!D||D.coin!==q.coin||D.interval!==q.interval)w("busy").textContent="Getting order flow. The first time for a coin and bar size takes about 10 seconds.";
+  try{const j=await ask("/flow",q);D={...j,coin:q.coin,interval:q.interval};w("out").hidden=false;const k=[q.coin,q.interval,q.cost].join();if(k!==scKey){SC=null;w("sc").replaceChildren();w("scP").textContent="Testing…"}show();w("busy").textContent="";
+   if(k!==scKey){try{SC=await ask("/scalp",q);scKey=k;scalps()}catch(e){w("scP").textContent=e.message}}}catch(e){w("err").textContent=e.message;w("busy").textContent=""}
+  busy=false;w("go").disabled=false}
+ $("ff").onsubmit=e=>{e.preventDefault();load()};setInterval(()=>{if(w("auto").checked&&!$("flowPage").hidden&&!document.hidden)load()},30000);
+ const nav=()=>{const f=location.hash==="#scalping";$("flowPage").hidden=!f;$("btPage").hidden=f;$("nav").querySelectorAll("a").forEach(a=>a.getAttribute("href")===(f?"#scalping":"#backtest")?a.setAttribute("aria-current","page"):a.removeAttribute("aria-current"));if(f){if(D)show();else load()}else if(DATA)draw()};
+ $("nav").hidden=false;addEventListener("hashchange",nav);let z;addEventListener("resize",()=>{clearTimeout(z);z=setTimeout(show,120)});nav();
+})()}
+</script>
