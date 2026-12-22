@@ -1,0 +1,215 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+import backtest
+from backtester import data, engine
+from backtester.indicators import INDICATORS, indicator
+from backtester.rules import RuleError, evaluate, peeks_ahead
+
+
+def frame(rows, start="2024-01-01"):
+    d = pd.DataFrame(rows, columns=["open", "high", "low", "close"], dtype=float)
+    d.index = pd.bdate_range(start, periods=len(d))
+    d["volume"] = 1000.0
+    return d
+
+
+def flat(*prices):
+    return frame([(p, p, p, p) for p in prices])
+
+
+def random_prices(n=600, seed=1):
+    r = np.random.default_rng(seed)
+    c = 100 * np.exp(np.cumsum(r.normal(0, 0.02, n)))
+    o = c * np.exp(r.normal(0, 0.01, n))
+    d = frame(np.c_[o, np.maximum(o, c) * 1.01, np.minimum(o, c) * 0.99, c])
+    d["volume"] = r.integers(1000, 9000, n).astype(float)
+    return d
+
+
+def sig(n, **on):
+    return {k: np.isin(np.arange(n), on.get(k, [])) for k in engine.RULES}
+
+
+def go(d, s=None, **on):
+    s = s or engine.Settings(cash=1000, slippage_pct=0)
+    return engine.simulate(d, sig(len(d), **on), s)
+
+
+def test_fills_at_next_open():
+    d = frame([(10, 10, 10, 10), (20, 25, 20, 25), (30, 30, 30, 30), (40, 50, 40, 50)])
+    eq, tr = go(d, buy=[0], sell=[2])
+    assert (tr[0]["entry"], tr[0]["exit"]) == (20, 40)
+    assert list(eq) == [1000, 1250, 1500, 2000]
+
+
+def test_costs_by_hand():
+    s = engine.Settings(cash=1000, slippage_pct=1, commission_pct=1, commission_flat=5)
+    eq, tr = go(flat(100, 100, 100, 100), s, buy=[0], sell=[1])
+    shares = 995 / (101 * 1.01)
+    assert eq.iloc[-1] == pytest.approx(shares * 99 * 0.99 - 5)
+    assert tr[0]["pnl"] == pytest.approx(eq.iloc[-1] - 1000)
+
+
+@pytest.mark.parametrize("bar,price,reason", [
+    ((100, 101, 85, 95), 90, "stop loss"),     # touched during the bar
+    ((80, 85, 75, 82), 80, "stop loss"),       # gapped through: worse fill at the open
+    ((100, 125, 99, 110), 120, "target"),
+    ((130, 131, 129, 130), 130, "target"),     # gapped past the target
+    ((100, 125, 85, 100), 90, "stop loss"),    # both touched: assume the worse one
+])
+def test_long_stops(bar, price, reason):
+    d = frame([(100,) * 4, (100,) * 4, bar, (100,) * 4])
+    _, tr = go(d, engine.Settings(cash=1000, slippage_pct=0, stop_loss_pct=10, take_profit_pct=20), buy=[0])
+    assert (tr[0]["exit"], tr[0]["reason"], tr[0]["exit_i"]) == (pytest.approx(price), reason, 2)
+
+
+def test_short_profit_and_stop():
+    eq, _ = go(flat(100, 100, 80, 80), short=[0], cover=[1])
+    assert eq.iloc[-1] == pytest.approx(1200)
+    d = frame([(100,) * 4, (100,) * 4, (100, 115, 95, 100)])
+    _, tr = go(d, engine.Settings(cash=1000, slippage_pct=0, stop_loss_pct=10), short=[0])
+    assert tr[0]["exit"] == pytest.approx(110) and tr[0]["pnl"] == pytest.approx(-100)
+
+
+def test_trailing_stop_uses_only_earlier_highs():
+    d = frame([(100,) * 4, (100,) * 4, (100, 150, 99, 150), (150, 150, 130, 130)])
+    _, tr = go(d, engine.Settings(cash=1000, slippage_pct=0, trailing_stop_pct=10), buy=[0])
+    assert tr[0]["exit_i"] == 3 and tr[0]["exit"] == pytest.approx(135)
+
+
+def test_max_hold_and_reversal():
+    _, tr = go(flat(*[10] * 8), engine.Settings(cash=1000, slippage_pct=0, max_hold_bars=3), buy=[0])
+    assert tr[0]["exit_i"] - tr[0]["entry_i"] == 3
+    _, tr = go(flat(*[10] * 6), buy=[0], short=[2])
+    assert [t["side"] for t in tr] == [1, -1] and tr[1]["entry_i"] == 3
+
+
+def test_profits_add_up_on_random_data():
+    for seed in range(20):
+        d, r = random_prices(300, seed), np.random.default_rng(seed)
+        signals = {k: r.random(300) < 0.1 for k in engine.RULES}
+        s = engine.Settings(stop_loss_pct=4, take_profit_pct=6, commission_pct=0.1, commission_flat=1, position_pct=60)
+        eq, tr = engine.simulate(d, signals, s)
+        assert len(tr) > 10
+        assert eq.iloc[-1] == pytest.approx(s.cash + sum(t["pnl"] for t in tr))
+
+
+def test_metrics_by_hand():
+    d = flat(100, 100, 150, 75, 75)
+    eq, tr, m = engine.run_window(d, sig(5, buy=[0], sell=[3]), engine.Settings(cash=1000, slippage_pct=0), 0, 5)
+    assert m["return"] == pytest.approx(-25) and m["drawdown"] == pytest.approx(-50)
+    assert m["trades"] == 1 and m["win_rate"] == 0 and m["exposure"] == pytest.approx(60)
+
+
+def test_indicator_values():
+    d = random_prices(80)
+    c = d.close.to_numpy()
+    assert evaluate("sma(5) > 0", d).sum() == 76
+    assert INDICATORS["sma"](d.close, 5).iloc[-1] == pytest.approx(c[-5:].mean())
+    # RSI and EMA recomputed with plain loops
+    up = down = None
+    for a, b in zip(c, c[1:]):
+        g, l = max(b - a, 0), max(a - b, 0)
+        up, down = (g, l) if up is None else (up + (g - up) / 14, down + (l - down) / 14)
+    # pandas starts smoothing one bar earlier with the same seed, so compare after it converges
+    assert INDICATORS["rsi"](d.close, 14).iloc[-1] == pytest.approx(100 * up / (up + down), abs=0.5)
+    e = c[0]
+    for v in c[1:]:
+        e += (v - e) * 2 / 11
+    assert INDICATORS["ema"](d.close, 10).iloc[-1] == pytest.approx(e)
+
+
+def test_candles():
+    d = frame([(10, 10.5, 8.5, 9), (8.9, 10.6, 8.8, 10.2), (10, 10.12, 9, 10.1)])
+    assert list(evaluate("bullish_engulfing()", d)) == [False, True, False]
+    assert list(evaluate("hammer()", d)) == [False, False, True]
+
+
+@pytest.mark.parametrize("name", sorted(INDICATORS))
+def test_no_builtin_uses_the_future(name):
+    d = random_prices(300)
+    args = {"crosses_above": "close, sma(20)", "crosses_below": "close, sma(20)"}.get(name, "")
+    v = f"{name}({args})"
+    boolean = True
+    try:
+        evaluate(v, d)
+    except RuleError:
+        boolean = False
+    rule = v if boolean else f"{v} > prev({v}, 3)"
+    full = evaluate(rule, d)
+    for cut in (120, 200, 299):
+        assert evaluate(rule, d.iloc[:cut]).equals(full.iloc[:cut])
+
+
+def test_future_use_is_caught():
+    @indicator
+    def cheat(x):
+        return x.shift(-1)
+    try:
+        d = random_prices()
+        assert peeks_ahead("cheat() > close", d, {}, None, evaluate("cheat() > close", d))
+    finally:
+        del INDICATORS["cheat"]
+    with pytest.raises(RuleError):
+        evaluate("prev(close, -1) > close", d)
+
+
+def test_rule_logic():
+    d = flat(*range(1, 11))
+    assert list(evaluate("close > 3 and not close > 5 or close == 9", d)) == [c in (4, 5, 9) for c in range(1, 11)]
+    assert evaluate("2 < close <= 4", d).sum() == 2
+    assert not evaluate("not close > sma(5)", d).any()      # no value yet is not a signal
+    assert evaluate("rsi(3) > 50", d).equals(evaluate("RSI(Close, n) > 50", d, {"N": 3}))
+
+
+@pytest.mark.parametrize("bad,hint", [
+    ("rsii(14) < 30", "rsi"), ("clse > 1", "close"), ("rsi(14)", "yes/no"), ("rsi < 30", "brackets"),
+    ("close >", "read the rule"), ("__import__('os').system('ls')", "not allowed"), ("close.shift(-1) > 1", "not allowed"),
+])
+def test_bad_rules_are_explained(bad, hint):
+    with pytest.raises(RuleError, match=hint):
+        evaluate(bad, random_prices(50))
+
+
+def test_extra_data_is_delayed_and_carried_forward(tmp_path):
+    f = tmp_path / "s.csv"
+    f.write_text("Date,My Score,note\n2024-01-02,5,a\n2024-01-04,7,b\n")
+    d = data.add_extra(flat(*[10] * 6), "AAPL", [{"file": str(f)}])
+    assert "note" not in d and d.my_score.isna().tolist()[:2] == [True, True]
+    assert d.my_score.tolist()[2:] == [5, 5, 7, 7]
+    assert "my_score" not in data.add_extra(flat(1, 2), "MSFT", [{"file": str(f), "ticker": "AAPL"}])
+
+
+def test_unfinished_bar_is_dropped():
+    d = flat(1, 2, 3).tz_localize("America/New_York")
+    day = d.index[-1]
+    assert len(data._drop_unfinished(d, "1d", day + pd.Timedelta(hours=12))) == 2
+    assert len(data._drop_unfinished(d, "1d", day + pd.Timedelta(hours=18))) == 3
+
+
+def test_tuning_never_sees_the_test_period():
+    d = random_prices(500)
+    st = {"name": "t", "buy": "ema(f) > ema(40)", "sell": "ema(f) < ema(40)", "params": {"f": [3, 5, 8, 13, 21]}}
+    a = engine.run_strategy(d, st, engine.Settings(), 0, None)
+    d2 = d.copy()
+    split = a["tuning"]["split"]
+    d2.iloc[split:, :4] *= np.linspace(1, 9, len(d) - split)[:, None]
+    b = engine.run_strategy(d2, st, engine.Settings(), 0, None)
+    assert a["params"] == b["params"]
+    assert [r["train"] for r in a["tuning"]["rows"]] == [r["train"] for r in b["tuning"]["rows"]]
+
+
+def test_own_csv_end_to_end(tmp_path, monkeypatch, capsys):
+    p = tmp_path / "prices.csv"
+    random_prices(400).rename_axis("Date").to_csv(p)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.toml").write_text(
+        f'[settings]\ntickers=["{p}"]\nstart="2024-01-01"\n[[strategy]]\nname="</script>x"\nbuy="rsi(14)<40"\nsell="rsi(14)>60"\n')
+    monkeypatch.setattr("sys.argv", ["backtest.py", "--no-open"])
+    assert backtest.main() == 0
+    html = next(tmp_path.glob("reports/*/report.html")).read_text()
+    assert "</script>x" not in html and "/*DATA*/" not in html
+    (tmp_path / "config.toml").write_text('[settings]\ntickrs=["A"]\n')
+    assert backtest.main() == 1 and "tickrs" in capsys.readouterr().out

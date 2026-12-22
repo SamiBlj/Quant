@@ -1,0 +1,50 @@
+# Edit this file, then press Cmd+Shift+B in VS Code to run it.
+
+[settings]
+tickers = ["AAPL", "MSFT"]     # Yahoo symbols, or a price file like "my_data/prices.csv"
+start = "2015-01-01"
+end = ""                       # empty = up to today
+interval = "1d"                # 5m 15m 30m 1h 1d 1wk 1mo
+cash = 10000
+position_pct = 100             # percent of the account used per trade
+slippage_pct = 0.05            # cost per side: filling slightly worse than the quoted price
+commission_pct = 0.0
+commission_flat = 0.0          # dollars per order
+
+# ---------------------------------------------------------------- your own data
+# Every numeric column in the file becomes a name you can use in rules.
+# delay_days = 1 means a value dated Monday can be used from Tuesday.
+#
+# [[data]]
+# file = "my_data/sentiment.csv"
+# ticker = "AAPL"              # optional: only for this stock
+# delay_days = 1
+
+# ---------------------------------------------------------------- strategies
+# Rules: buy, sell (and optionally short, cover). Combine with and / or / not.
+# Optional exits: stop_loss_pct, take_profit_pct, trailing_stop_pct, max_hold_bars
+
+[[strategy]]
+name = "Golden cross"
+buy  = "crosses_above(sma(50), sma(200))"
+sell = "crosses_below(sma(50), sma(200))"
+
+[[strategy]]
+name = "RSI dip in an uptrend"
+buy  = "rsi(14) < 35 and close > sma(200)"
+sell = "rsi(14) > 60"
+stop_loss_pct = 8
+
+[[strategy]]
+name = "Engulfing candle + volume"
+buy  = "bullish_engulfing() and volume_spike(20) > 1.2"
+sell = "bearish_engulfing()"
+trailing_stop_pct = 10
+
+# Lists in params are tried in every combination. The best is picked on the first
+# 70% of the period, then checked on the last 30%, which it never saw.
+[[strategy]]
+name = "Tuned EMA cross"
+buy  = "ema(fast) > ema(slow)"
+sell = "ema(fast) < ema(slow)"
+params = { fast = [10, 20, 30], slow = [50, 100, 150] }

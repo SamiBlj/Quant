@@ -1,0 +1,207 @@
+"""Simulates trades bar by bar.
+
+Timing: a rule is checked at a bar's close and the order fills at the NEXT bar's
+open, so no trade uses information it could not have had. Stops and targets fill
+during the bar, or at the open if the price gaps past them. If a stop and a
+target are both touched in the same bar, the stop is assumed to come first.
+"""
+import itertools
+import math
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+from .rules import RuleError, evaluate, peeks_ahead
+
+RULES = ("buy", "sell", "short", "cover")
+MAX_COMBOS = 500
+
+
+@dataclass
+class Settings:
+    cash: float = 10_000
+    position_pct: float = 100      # share of the account put into each trade
+    commission_pct: float = 0.0    # per side, percent of trade value
+    commission_flat: float = 0.0   # per side, in dollars
+    slippage_pct: float = 0.05     # per side, how much worse than the quoted price you fill
+    stop_loss_pct: float = 0
+    take_profit_pct: float = 0
+    trailing_stop_pct: float = 0
+    max_hold_bars: int = 0
+
+
+def simulate(d, signals, s, start=0, end=None):
+    """Trade d[start:end]. Returns (equity series, list of trades)."""
+    o, h, l, c = (d[k].to_numpy(float) for k in ("open", "high", "low", "close"))
+    buy, sell, short, cover = (np.asarray(signals[k], bool) for k in RULES)
+    end = len(d) if end is None else end
+    slip, comm = s.slippage_pct / 100, s.commission_pct / 100
+    cash, pos = float(s.cash), 0.0
+    equity, trades, t = np.empty(end - start), [], None
+
+    def close_trade(i, price, reason):
+        nonlocal cash, pos, t
+        fill = price * (1 - slip if pos > 0 else 1 + slip)
+        cash += pos * fill - abs(pos) * fill * comm - s.commission_flat
+        t.update(exit_i=i, exit=fill, reason=reason, pnl=cash - t["cash_before"])
+        trades.append(t)
+        pos, t = 0.0, None
+
+    for i in range(start, end):
+        # 1. At the open: act on the previous bar's signals.
+        if i > 0:
+            p = i - 1
+            if pos > 0 and (sell[p] or short[p]):
+                close_trade(i, o[i], "rule")
+            elif pos < 0 and (cover[p] or buy[p]):
+                close_trade(i, o[i], "rule")
+            elif pos and s.max_hold_bars and i - t["entry_i"] >= s.max_hold_bars:
+                close_trade(i, o[i], "max hold")
+            if not pos:
+                go_long = buy[p] and not sell[p] and not short[p]
+                go_short = short[p] and not cover[p] and not buy[p]
+                budget = cash * s.position_pct / 100 - s.commission_flat
+                if (go_long or go_short) and budget > 0:
+                    side = 1 if go_long else -1
+                    fill = o[i] * (1 + side * slip)
+                    shares = budget / (fill * (1 + comm))
+                    t = dict(side=side, entry_i=i, entry=fill, shares=shares, cash_before=cash, best=fill)
+                    pos = side * shares
+                    cash -= pos * fill + shares * fill * comm + s.commission_flat
+        # 2. During the bar: stops and targets. Working in "side" terms covers longs and shorts.
+        if pos:
+            side, e = t["side"], t["entry"]
+            stops = []
+            if s.stop_loss_pct:
+                stops.append((e * (1 - side * s.stop_loss_pct / 100), "stop loss"))
+            if s.trailing_stop_pct:
+                stops.append((t["best"] * (1 - side * s.trailing_stop_pct / 100), "trailing stop"))
+            stop, why = max(stops, key=lambda v: side * v[0]) if stops else (None, "")
+            target = e * (1 + side * s.take_profit_pct / 100) if s.take_profit_pct else None
+            worst, best = (l[i], h[i]) if side > 0 else (h[i], l[i])
+            if stop is not None and side * o[i] <= side * stop:
+                close_trade(i, o[i], why)
+            elif target is not None and side * o[i] >= side * target:
+                close_trade(i, o[i], "target")
+            elif stop is not None and side * worst <= side * stop:
+                close_trade(i, stop, why)
+            elif target is not None and side * best >= side * target:
+                close_trade(i, target, "target")
+            else:
+                t["best"] = max(t["best"], best) if side > 0 else min(t["best"], best)
+        # 3. At the close: value the account.
+        equity[i - start] = cash + pos * c[i]
+        if pos and equity[i - start] <= 0:      # a short can lose more than the account
+            close_trade(i, c[i], "wiped out")
+            equity[i - start] = cash
+
+    if t:
+        t.update(exit_i=None, exit=c[end - 1], reason="still open", pnl=equity[-1] - t["cash_before"])
+        trades.append(t)
+    return pd.Series(equity, index=d.index[start:end]), trades
+
+
+def metrics(equity, trades, cash):
+    n = len(equity)
+    years = max((equity.index[-1] - equity.index[0]).days / 365.25, 1 / 365.25)
+    r = equity.pct_change(fill_method=None)
+    r.iloc[0] = equity.iloc[0] / cash - 1
+    total = equity.iloc[-1] / cash
+    peak = equity.cummax().clip(lower=cash)
+    closed = [t for t in trades if t["exit_i"] is not None]
+    wins = [t["pnl"] for t in closed if t["pnl"] > 0]
+    losses = [t["pnl"] for t in closed if t["pnl"] <= 0]
+    # Exits at the open don't hold that bar; exits during the bar do.
+    held = sum((t["start_i"] + n if t["exit_i"] is None
+                else t["exit_i"] + (t["reason"] not in ("rule", "max hold"))) - t["entry_i"] for t in trades)
+    sd = r.std()
+    return {
+        "final": float(equity.iloc[-1]),
+        "return": 100 * (total - 1),
+        "cagr": 100 * (total ** (1 / years) - 1) if total > 0 and years >= 1 else None,
+        "drawdown": 100 * float((equity / peak - 1).min()),
+        "sharpe": float(r.mean() / sd * math.sqrt(n / years)) if sd > 1e-12 else None,
+        "trades": len(closed),
+        "win_rate": 100 * len(wins) / len(closed) if closed else None,
+        "profit_factor": sum(wins) / -sum(losses) if losses and sum(losses) < 0 else None,
+        "exposure": 100 * held / n,
+    }
+
+
+def run_window(d, signals, s, start, end):
+    equity, trades = simulate(d, signals, s, start, end)
+    for t in trades:
+        t["start_i"] = start
+    return equity, trades, metrics(equity, trades, s.cash)
+
+
+def _combos(params):
+    lists = {k: v if isinstance(v, list) else [v] for k, v in params.items()}
+    count = math.prod(len(v) for v in lists.values())
+    if count > MAX_COMBOS:
+        raise RuleError(f"{count} parameter combinations is too many (limit {MAX_COMBOS})")
+    return [dict(zip(lists, combo)) for combo in itertools.product(*lists.values())]
+
+
+def run_strategy(d, strat, s, start, symbol, train_pct=70):
+    """Backtest one strategy. If params contain lists, pick values on the first
+    part of the period and check them on the part they never saw."""
+    def signals(params):
+        return {k: evaluate(strat.get(k), d, params, symbol) for k in RULES}
+
+    combos = _combos(strat.get("params", {}))
+    end, tuning, params = len(d), None, combos[0]
+    if len(combos) > 1:
+        split = start + int((end - start) * train_pct / 100)
+        rows = []
+        for p in combos:
+            sig = signals(p)
+            train = run_window(d, sig, s, start, split)[2]
+            test = run_window(d, sig, s, split, end)[2]
+            rows.append({"params": p, "train": train, "test": test})
+        # Ranked on the tuning period only. Combinations with under 5 trades go last.
+        rows.sort(key=lambda r: (r["train"]["trades"] >= 5,
+                                 r["train"]["sharpe"] if r["train"]["sharpe"] is not None else -99), reverse=True)
+        params = rows[0]["params"]
+        tuning = {"split": split, "tested": len(rows), "rows": rows[:10]}
+        hold = {**{k: np.zeros(end, bool) for k in RULES}, "buy": np.ones(end, bool)}
+        tuning["hold_test"] = run_window(d, hold, buy_hold_settings(s), split, end)[2]
+
+    sig = signals(params)
+    equity, trades, m = run_window(d, sig, s, start, end)
+    warnings = []
+    for k in RULES:
+        if strat.get(k) and peeks_ahead(strat[k], d, params, symbol, sig[k]):
+            warnings.append(f"The {k} rule uses future prices, so these results are not real. "
+                            "Check any indicator you wrote yourself.")
+    if m["trades"] < 30:
+        warnings.append(f"Only {m['trades']} completed trades. Under about 30, luck can easily explain the result.")
+    last = {k: bool(v.iloc[-1]) for k, v in sig.items()}
+    held = trades[-1]["side"] if trades and trades[-1]["exit_i"] is None else 0
+    return dict(name=strat["name"], params=params, equity=equity, trades=trades, metrics=m,
+                tuning=tuning, warnings=warnings, status=_status(held, last))
+
+
+def buy_hold_settings(s):
+    return Settings(cash=s.cash, commission_pct=s.commission_pct, commission_flat=s.commission_flat,
+                    slippage_pct=s.slippage_pct)
+
+
+def buy_and_hold(d, s, start):
+    n = len(d)
+    sig = {**{k: np.zeros(n, bool) for k in RULES}, "buy": np.ones(n, bool)}
+    equity, trades, m = run_window(d, sig, buy_hold_settings(s), start, n)
+    return dict(name="Buy and hold", params={}, equity=equity, trades=trades, metrics=m,
+                tuning=None, warnings=[], status="")
+
+
+def _status(held, last):
+    now = {1: "Holding long", -1: "Holding short", 0: "In cash"}[held]
+    if held > 0 and (last["sell"] or last["short"]) or held < 0 and (last["cover"] or last["buy"]):
+        return now + "; exit rule is true on the last bar"
+    if not held and last["buy"] and not last["sell"] and not last["short"]:
+        return now + "; buy rule is true on the last bar"
+    if not held and last["short"] and not last["cover"] and not last["buy"]:
+        return now + "; short rule is true on the last bar"
+    return now

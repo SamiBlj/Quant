@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Backtest report</title>
+<style>
+:root{color-scheme:light;--page:#f9f9f9;--card:#fff;--ink:#191919;--ink2:#666;--grid:#e7e7e7;--axis:#c2c2c2;--strat:#257de0;--hold:#f47230;--in:#008a17;--out:#ec4647;--sel:#eaf2fc}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#0b0b0b;--card:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;--strat:#338ced;--hold:#e76624;--in:#0aac23;--out:#eb6263;--sel:#1c2b3d}}
+*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1080px;margin:auto;padding:28px 20px 60px}h1{font-size:26px;margin:0}h2{font-size:17px;margin:0 0 4px}
+p{margin:4px 0}.sub{color:var(--ink2);font-size:13px}.card{background:var(--card);border:1px solid var(--grid);border-radius:10px;padding:18px;margin-top:16px}
+#tabs{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}button{font:inherit;color:inherit;background:none;border:1px solid var(--axis);border-radius:8px;padding:5px 14px;cursor:pointer}
+button[aria-pressed=true]{background:var(--sel);border-color:var(--strat)}td button{border:0;padding:0;text-align:left}td button:hover{text-decoration:underline}
+button:focus-visible,svg:focus-visible{outline:2px solid var(--strat);outline-offset:2px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px}th{font-weight:500;color:var(--ink2);font-size:13px}
+th,td{padding:7px 10px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--grid);font-variant-numeric:tabular-nums}th:first-child,td:first-child{text-align:left}
+tr.sel td{background:var(--sel)}#trades{max-height:420px;overflow:auto}#trades th{position:sticky;top:0;background:var(--card)}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:10px 0 0}dt{color:var(--ink2);font-size:13px}dd{margin:0;font-size:19px;font-weight:600}
+code{font:13px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}.warn{margin-top:8px}.warn::before{content:"\26A0\00a0 "}
+.legend{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;color:var(--ink2);margin:6px 0}.legend i{font-style:normal;margin-right:6px}
+.line{display:inline-block;width:16px;height:2px;vertical-align:middle}.plot{position:relative}svg{display:block;width:100%}svg text{fill:var(--ink2);font-size:12px}
+.tip{position:absolute;top:4px;pointer-events:none;background:var(--card);border:1px solid var(--axis);border-radius:8px;padding:7px 10px;font-size:13px;white-space:nowrap}.tip b{font-weight:600}
+</style></head><body><main>
+<h1>Backtest report</h1><p class="sub" id="meta"></p><div id="tabs"></div>
+<section class="card"><h2 id="snapT"></h2><p class="sub">Indicator readings on the last completed bar</p><dl id="snap"></dl></section>
+<section class="card"><h2>Strategies compared</h2><p class="sub">Select a strategy to see its details below</p><div class="scroll"><table id="cmp"></table></div></section>
+<section class="card"><h2 id="name"></h2><div id="rules"></div><p id="status"></p><div id="warn"></div></section>
+<section class="card" id="tuneCard"><h2>Did the tuning hold up?</h2><p class="sub" id="tuneP"></p><div class="scroll"><table id="tune"></table></div></section>
+<section class="card"><h2>Account value</h2><div class="legend" id="lg1"></div><div class="plot" id="c1"></div></section>
+<section class="card"><h2>Drop from the previous high</h2><div class="legend" id="lg2"></div><div class="plot" id="c2"></div></section>
+<section class="card"><h2>Price and trades</h2><div class="legend" id="lg3"></div><div class="plot" id="c3"></div></section>
+<section class="card"><h2>Trades</h2><div id="trades"><table id="tt"></table></div></section>
+<p class="sub" style="margin-top:20px">Past results don't predict future ones. This is a simulation: it leaves out taxes, short-borrowing fees and interest on cash, and assumes every order fills. Prices are adjusted for splits and dividends, so they can differ from the prices quoted at the time.</p>
+</main><script>
+const DATA=/*DATA*/null;
+const $=id=>document.getElementById(id);
+const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e};
+const NS="http://www.w3.org/2000/svg";
+const sv=(tag,at,text)=>{const e=document.createElementNS(NS,tag);for(const k in at)e.setAttribute(k,at[k]);if(text!=null)e.textContent=text;return e};
+const n=(v,d=1)=>v==null?"–":v.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d});
+const pct=v=>v==null?"–":n(v)+"%",usd=v=>v==null?"–":(v<0?"-$":"$")+n(Math.abs(v),0);
+let T=0,S=0;
+function table(t,head,rows,sel){t.replaceChildren();const h=el("tr");head.forEach(x=>{const c=el("th",x);c.scope="col";h.append(c)});const th=el("thead");th.append(h);const b=el("tbody");
+ rows.forEach((r,i)=>{const tr=el("tr",null,i===sel?"sel":"");r.forEach(x=>{const td=el("td");td.append(x instanceof Node?x:String(x));tr.append(td)});b.append(tr)});t.append(th,b)}
+function legend(id,items){$(id).replaceChildren(...items.map(([c,t,sym])=>{const s=el("span"),k=el("i",sym||"");if(sym)k.style.color=c;else{k.className="line";k.style.background=c}s.append(k,t);return s}))}
+function ticks(lo,hi){const raw=(hi-lo)/4||1,p=10**Math.floor(Math.log10(raw)),st=[1,2,2.5,5,10].map(m=>m*p).find(s=>s>=raw),o=[];for(let v=Math.floor(lo/st)*st;v<hi+st*.999;v+=st)o.push(+v.toPrecision(12));return o}
+function chart(id,dates,series,fmt,opt={}){
+ const box=$(id),W=box.clientWidth,H=opt.h||280,L=64,R=14,B=26,Tp=12;box.replaceChildren();
+ const all=series.flatMap(s=>s.v).filter(v=>v!=null);let lo=Infinity,hi=-Infinity;for(const v of all){if(v<lo)lo=v;if(v>hi)hi=v}
+ const ty=ticks(lo,hi);lo=ty[0];hi=ty.at(-1);const N=dates.length,x=i=>L+(W-L-R)*i/(N-1),y=v=>Tp+(H-Tp-B)*(1-(v-lo)/(hi-lo||1));
+ const g=sv("svg",{viewBox:`0 0 ${W} ${H}`,height:H,tabindex:0,role:"img","aria-label":opt.label});
+ ty.forEach(v=>{g.append(sv("line",{x1:L,x2:W-R,y1:y(v),y2:y(v),stroke:"var(--grid)"}),sv("text",{x:L-8,y:y(v)+4,"text-anchor":"end"},fmt(v)))});
+ const marks=[];dates.forEach((d,i)=>{const k=N>500?d.slice(0,4):d.slice(0,7);if(i&&k!==marks.at(-1)?.k)marks.push({k,i});else if(!i)marks.push({k,i:-1})});
+ let px=-99;marks.filter(m=>m.i>0).forEach(m=>{const X=x(m.i);if(X-px>58&&X<W-R-22){g.append(sv("text",{x:X,y:H-6,"text-anchor":"middle"},m.k));px=X}});
+ if(opt.split!=null){const X=x(opt.split);g.append(sv("line",{x1:X,x2:X,y1:Tp,y2:H-B,stroke:"var(--ink2)","stroke-width":1.5,"stroke-dasharray":"6 4"}),sv("text",{x:X-6,y:Tp+10,"text-anchor":"end"},"tuned on this"),sv("text",{x:X+6,y:Tp+10},"unseen"))}
+ series.forEach(s=>g.append(sv("path",{d:s.v.map((v,i)=>(i?"L":"M")+x(i).toFixed(1)+" "+y(v).toFixed(1)).join(""),fill:"none",stroke:s.c,"stroke-width":2,"stroke-linejoin":"round"})));
+ (opt.marks||[]).forEach(m=>{const X=x(m.i),Y=y(m.v),u=m.up?1:-1;g.append(sv("path",{d:`M${X} ${Y+u*4}l5 ${u*9}h-10z`,fill:m.up?"var(--in)":"var(--out)",stroke:"var(--card)","stroke-width":1}))});
+ const cross=sv("line",{y1:Tp,y2:H-B,stroke:"var(--ink2)",visibility:"hidden"});g.append(cross);const tip=el("div",null,"tip");tip.hidden=true;box.append(g,tip);let cur=N-1;
+ const show=i=>{cur=Math.max(0,Math.min(N-1,i));const X=x(cur);cross.setAttribute("x1",X);cross.setAttribute("x2",X);cross.setAttribute("visibility","visible");tip.replaceChildren(el("div",dates[cur],"sub"));
+  series.forEach(s=>{const r=el("div"),k=el("span",null,"line");k.style.background=s.c;k.style.marginRight="7px";r.append(k,el("b",fmt(s.v[cur],1)),el("span","  "+s.n,"sub"));tip.append(r)});
+  (opt.marks||[]).filter(m=>m.i===cur).forEach(m=>tip.append(el("div",m.t)));tip.hidden=false;const w=tip.offsetWidth;tip.style.left=(X+12+w>W?Math.max(0,X-w-12):X+12)+"px"};
+ const hide=()=>{tip.hidden=true;cross.setAttribute("visibility","hidden")};
+ g.onpointermove=e=>show(Math.round((e.clientX-g.getBoundingClientRect().left-L)/(W-L-R)*(N-1)));g.onpointerleave=hide;g.onblur=hide;g.onfocus=()=>{if(g.matches(":focus-visible"))show(cur)};
+ g.onkeydown=e=>{const s={ArrowLeft:-1,ArrowRight:1}[e.key];if(s){e.preventDefault();show(cur+s*(e.shiftKey?20:1))}}}
+function draw(){
+ const t=DATA.tickers[T],hold=t.runs.at(-1),r=t.runs[S],m=r.metrics,isHold=r===hold;
+ $("meta").textContent=`${t.dates[0]} to ${t.dates.at(-1)} · ${DATA.settings} · run ${DATA.created}`;
+ $("tabs").replaceChildren(...(DATA.tickers.length>1?DATA.tickers.map((k,i)=>{const b=el("button",k.ticker);b.setAttribute("aria-pressed",i===T);b.onclick=()=>{T=i;draw()};return b}):[]));
+ $("snapT").textContent=t.ticker+" at the last close";$("snap").replaceChildren(...Object.entries(t.snapshot).map(([k,v])=>{const d=el("div"),p=k.endsWith("%");d.append(el("dt",p?k.slice(0,-2):k),el("dd",v==null?"–":p?(v>0&&!k.includes("ATR")?"+":"")+n(v)+"%":n(v,k==="Last close"?2:1)));return d}));
+ table($("cmp"),["Strategy","Total return","Per year","Worst drop","Sharpe","Trades","Win rate","Profit factor","Time invested"],t.runs.map((q,i)=>{const b=el("button",q.name),z=q.metrics;b.setAttribute("aria-label","Show "+q.name);b.onclick=()=>{S=i;draw()};return[b,pct(z.return),pct(z.cagr),pct(z.drawdown),n(z.sharpe,2),z.trades,z.win_rate==null?"–":n(z.win_rate,0)+"%",n(z.profit_factor,2),n(z.exposure,0)+"%"]}),S);
+ $("name").textContent=r.name;$("rules").replaceChildren(...Object.entries(r.rules).map(([k,v])=>{const p=el("p");p.append(el("span",k.replaceAll("_"," ").replace(" pct"," %")+": ","sub"),el("code",v));return p}));
+ const ps=Object.entries(r.params);if(ps.length){const p=el("p");p.append(el("span","settings used: ","sub"),el("code",ps.map(([k,v])=>k+" = "+v).join(", ")));$("rules").append(p)}
+ $("status").textContent=isHold?"Buys at the first open and never sells. Use it as the yardstick.":"On the last bar: "+r.status.charAt(0).toLowerCase()+r.status.slice(1)+".";
+ $("warn").replaceChildren(...r.warnings.map(w=>el("p",w,"warn")));
+ const u=r.tuning;$("tuneCard").hidden=!u;if(u){$("tuneP").textContent=`${u.tested} combinations were tried, ranked by Sharpe on the period before ${t.dates[u.split]}. The unseen columns are the fairer test: buy and hold returned ${pct(u.hold_test.return)} there. If the top rows do much worse on unseen data, the settings were probably fitted to noise.`;
+  table($("tune"),["Settings","Tuned: return","Tuned: Sharpe","Tuned: trades","Unseen: return","Unseen: Sharpe","Unseen: trades"],u.rows.map(q=>[Object.entries(q.params).map(([k,v])=>k+" "+v).join(", "),pct(q.train.return),n(q.train.sharpe,2),q.train.trades,pct(q.test.return),n(q.test.sharpe,2),q.test.trades]),0)}
+ const dd=e=>{let p=+e[0];return e.map(v=>{p=Math.max(p,v);return 100*(v/p-1)})};
+ const two=f=>[{n:hold.name,c:"var(--hold)",v:f(hold.equity)},...(isHold?[]:[{n:r.name,c:"var(--strat)",v:f(r.equity)}])],lg=[...(isHold?[]:[["var(--strat)",r.name]]),["var(--hold)",hold.name]];
+ legend("lg1",lg);legend("lg2",lg);legend("lg3",[["var(--ink2)","Close"],["var(--in)","Enter long or exit short","▲"],["var(--out)","Exit long or enter short","▼"]]);
+ chart("c1",t.dates,two(e=>e),usd,{split:u?.split,label:"Account value over time"});chart("c2",t.dates,two(dd),(v,tip)=>n(v,tip?1:0)+"%",{h:200,label:"Drawdown over time"});
+ const at=new Map(t.dates.map((d,i)=>[d,i])),mk=[];r.trades.forEach(q=>{const L=q.side==="Long",a=at.get(q.entry_date);mk.push({i:a,v:t.close[a],up:L,t:(L?"Buy at ":"Short at ")+n(q.entry,2)});if(q.exit_date){const b=at.get(q.exit_date);mk.push({i:b,v:t.close[b],up:!L,t:(L?"Sell at ":"Cover at ")+n(q.exit,2)+" ("+q.reason+")"})}});
+ chart("c3",t.dates,[{n:"Close",c:"var(--ink2)",v:t.close}],(v,tip)=>n(v,tip||v%1?2:0),{marks:mk,h:320,label:"Closing price with trades"});
+ table($("tt"),["Side","Entered","At","Exited","At","Profit","Profit %","Why it closed"],r.trades.toReversed().map(q=>[q.side,q.entry_date,n(q.entry,2),q.exit_date||"–",n(q.exit,2),usd(q.pnl),pct(q.pct),q.reason]));
+}
+draw();let w;addEventListener("resize",()=>{clearTimeout(w);w=setTimeout(draw,120)});
+</script></body></html>

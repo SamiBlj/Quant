@@ -1,0 +1,159 @@
+"""Run your backtests:  uv run backtest.py
+
+Everything is set in config.toml. For a quick one-off test:
+  uv run backtest.py --ticker TSLA --buy "rsi(14) < 30" --sell "rsi(14) > 60"
+"""
+import argparse
+import dataclasses
+import sys
+import tomllib
+import webbrowser
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+import my_indicators  # noqa: F401  (registers your own indicators)
+from backtester import data, engine, report
+from backtester.indicators import INDICATORS
+from backtester.rules import RuleError
+
+GENERAL = {"tickers": [], "start": "2015-01-01", "end": "", "interval": "1d", "train_pct": 70}
+RISK = {"position_pct", "stop_loss_pct", "take_profit_pct", "trailing_stop_pct", "max_hold_bars"}
+INTERVALS = ("5m", "15m", "30m", "1h", "1d", "1wk", "1mo")
+
+
+class ConfigError(Exception):
+    pass
+
+
+def check_keys(given, allowed, where):
+    unknown = set(given) - set(allowed)
+    if unknown:
+        raise ConfigError(f"{where}: unknown setting {', '.join(sorted(unknown))}. Allowed: {', '.join(sorted(allowed))}")
+
+
+def make_settings(values, where):
+    s = engine.Settings(**values)
+    for k, v in dataclasses.asdict(s).items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+            raise ConfigError(f"{where}: {k} must be a number of 0 or more")
+    if not 0 < s.position_pct <= 100:
+        raise ConfigError(f"{where}: position_pct must be between 0 and 100")
+    if s.cash <= 0 or s.stop_loss_pct >= 100 or s.trailing_stop_pct >= 100:
+        raise ConfigError(f"{where}: cash must be above 0, and stops below 100")
+    return s
+
+
+def load_config(args):
+    try:
+        cfg = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ConfigError(f"{args.config} not found")
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{args.config} has a typo: {e}")
+    check_keys(cfg, {"settings", "data", "strategy"}, args.config)
+    raw = cfg.get("settings", {})
+    account = {f.name for f in dataclasses.fields(engine.Settings)}
+    check_keys(raw, account | set(GENERAL), "[settings]")
+    general = {**GENERAL, **{k: v for k, v in raw.items() if k in GENERAL}}
+    base = {k: v for k, v in raw.items() if k in account}
+
+    for name in ("start", "end", "interval"):
+        if getattr(args, name):
+            general[name] = getattr(args, name)
+    if args.ticker:
+        general["tickers"] = args.ticker.replace(",", " ").split()
+    strategies = cfg.get("strategy", [])
+    if args.buy or args.short:
+        strategies = [{"name": "Quick test", **{k: getattr(args, k) for k in engine.RULES if getattr(args, k)}}]
+    if not general["tickers"] or not strategies:
+        raise ConfigError("Add at least one ticker and one [[strategy]] to config.toml")
+    if general["interval"] not in INTERVALS:
+        raise ConfigError(f"interval must be one of {', '.join(INTERVALS)}")
+    if not 10 <= general["train_pct"] <= 90:
+        raise ConfigError("train_pct must be between 10 and 90")
+    for k in ("start", "end"):
+        try:
+            general[k] = pd.Timestamp(general[k]).strftime("%Y-%m-%d") if general[k] else ""
+        except ValueError:
+            raise ConfigError(f"{k} must be a date like 2020-01-31")
+    if not general["start"]:
+        raise ConfigError("start needs a date like 2015-01-01")
+
+    names = set()
+    for i, st in enumerate(strategies, 1):
+        st.setdefault("name", f"Strategy {i}")
+        where = f"strategy '{st['name']}'"
+        check_keys(st, {"name", "params", *engine.RULES, *RISK}, where)
+        if st["name"] in names:
+            raise ConfigError(f"Two strategies are called '{st['name']}'")
+        names.add(st["name"])
+        if not (st.get("buy") or st.get("short")):
+            raise ConfigError(f"{where} needs a buy or short rule")
+        risk = {k: v for k, v in st.items() if k in RISK}
+        st["settings"] = make_settings({**base, **risk}, where)
+    for src in cfg.get("data", []):
+        check_keys(src, {"file", "date_column", "ticker", "delay_days"}, "[[data]]")
+        if "file" not in src:
+            raise ConfigError("[[data]] needs a file")
+        if src.get("delay_days", 1) < 0:
+            raise ConfigError("delay_days can't be negative: that would use future data")
+    return general, make_settings(base, "[settings]"), strategies, cfg.get("data", [])
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Backtest indicator strategies. Settings live in config.toml.")
+    ap.add_argument("--config", default="config.toml")
+    ap.add_argument("--ticker", help="override tickers, e.g. AAPL or 'AAPL MSFT'")
+    for rule in engine.RULES:
+        ap.add_argument(f"--{rule}", help=f"{rule} rule for a quick test")
+    ap.add_argument("--start")
+    ap.add_argument("--end")
+    ap.add_argument("--interval", choices=INTERVALS)
+    ap.add_argument("--no-open", action="store_true", help="don't open the report in the browser")
+    ap.add_argument("--list", action="store_true", help="list every indicator")
+    args = ap.parse_args()
+
+    if args.list:
+        for name, fn in sorted(INDICATORS.items()):
+            print(f"  {name:<20}{(fn.__doc__ or '').strip().splitlines()[0] if fn.__doc__ else ''}")
+        return 0
+
+    try:
+        general, base, strategies, sources = load_config(args)
+    except ConfigError as e:
+        print(f"Config problem: {e}")
+        return 1
+
+    symbol = data.symbol_loader(general["start"], general["end"], general["interval"])
+    results, failed = [], False
+    for ticker in general["tickers"]:
+        ticker = ticker if ticker.lower().endswith(".csv") else ticker.upper()
+        try:
+            d = data.load_prices(ticker, general["start"], general["end"], general["interval"])
+            d = data.add_extra(d, ticker, sources)
+            start = int(d.index.searchsorted(pd.Timestamp(general["start"])))
+            runs = []
+            for st in strategies:
+                r = engine.run_strategy(d, st, st["settings"], start, symbol, general["train_pct"])
+                r["rules"] = {k: v for k, v in st.items() if k in (*engine.RULES, *RISK)}
+                runs.append(r)
+            results.append((ticker, d, start, runs, engine.buy_and_hold(d, base, start)))
+            report.print_summary(*results[-1])
+        except (data.DataError, RuleError) as e:
+            print(f"\n{ticker}: {e}")
+            failed = True
+    if not results:
+        return 1
+    text = (f"${base.cash:,.0f} start, {base.slippage_pct}% slippage and {base.commission_pct}% + "
+            f"${base.commission_flat:g} commission per side, {general['interval']} bars")
+    page = report.build(results, text, "reports", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    print(f"\nReport: {page}")
+    if not args.no_open:
+        webbrowser.open(page.resolve().as_uri())
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
