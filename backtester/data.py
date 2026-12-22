@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import binance
+from . import alpaca, binance
 
 PRICES = ["open", "high", "low", "close", "volume"]
 # History fetched before the start date, so long indicators are ready on day one.
@@ -19,7 +19,11 @@ CACHE_SECONDS = 3600
 MAX_DAYS = {"1m": 6, "5m": 59, "15m": 59, "30m": 59, "1h": 729}
 # Binance keeps everything; this keeps a run of all strategies to about a minute.
 MAX_CRYPTO_DAYS = {"1m": 20, "5m": 90, "15m": 270, "30m": 540, "1h": 1080}
+# Alpaca has US stocks since 2016. Stocks trade fewer hours a day, so the same run covers more days.
+MAX_ALPACA_DAYS = {"1m": 100, "5m": 500, "15m": 1500, "30m": 3000, "1h": 4000}
 CRYPTO_WARMUP_BARS = 1100
+CRYPTO_WARMUP_DAYS = 31      # for rules that look back several weeks (not on 1 minute bars)
+FEW_STRATEGIES = 5           # with this few, crypto runs can go back four times as far
 
 # Names used on TradingView and trading platforms -> Yahoo's symbol.
 ALIASES = {
@@ -32,6 +36,10 @@ ALIASES = {
 }
 CURRENCIES = "USD EUR GBP JPY CHF AUD NZD CAD CNY HKD SGD SEK NOK DKK ZAR TRY MXN INR PLN AED".split()
 COINS = "BTC ETH SOL XRP DOGE ADA BNB LTC DOT AVAX LINK".split()
+GOLD = "PAXGUSDT"            # a token worth one ounce of gold, traded on Binance
+# Before this it traded so little that its price bounced around artificially, which
+# makes reversal rules look good. From here on it behaves like gold futures.
+GOLD_FROM = "2025-04-01"
 VENUES = "NASDAQ NYSE AMEX OANDA TVC FX FX_IDC FOREXCOM CAPITALCOM SP DJ CBOE BINANCE COINBASE BITSTAMP KRAKEN".split()
 
 
@@ -39,8 +47,8 @@ class DataError(Exception):
     pass
 
 
-def resolve(ticker):
-    """Translate common names to Yahoo symbols. Returns (symbol, note or None)."""
+def resolve(ticker, interval="1d"):
+    """Translate common names to the symbols the price sources use. Returns (symbol, note or None)."""
     if ticker.lower().endswith(".csv"):
         return ticker, None
     name = ticker.upper()
@@ -48,6 +56,11 @@ def resolve(ticker):
     if rest and venue in VENUES:
         name = rest
     bare = name.replace("/", "")
+    if bare in ("PAXGUSD", "PAXGUSDT"):
+        return GOLD, None
+    if bare == "XAUUSD" and interval in ("1m", "5m", "15m", "30m"):
+        return GOLD, (f"{ticker.upper()}: using {GOLD}, a token worth one ounce of gold, because Yahoo has only 60 days "
+                      "of short bars for gold. Hours when the gold market is closed are left out. Type GC=F for gold futures.")
     if bare in ALIASES:
         symbol, what = ALIASES[bare]
         return symbol, f"{ticker.upper()}: using Yahoo's {symbol} ({what})."
@@ -60,20 +73,48 @@ def resolve(ticker):
 
 
 def is_crypto(symbol):
-    return symbol.endswith("USDT") and symbol[:-4] in COINS
+    return symbol.endswith("USDT") and symbol[:-4] in (*COINS, "PAXG")
 
 
-def limit_start(start, interval, symbol=""):
-    """Yahoo refuses the whole request if short bars start too early, so move the start."""
-    limits = MAX_CRYPTO_DAYS if is_crypto(symbol) else MAX_DAYS
+def limit_start(start, interval, symbol="", strategies=99):
+    """Move the start if the source doesn't go back that far, or if the run would be very slow."""
+    stock = _use_alpaca(symbol, interval)
+    limits = MAX_CRYPTO_DAYS if is_crypto(symbol) else MAX_ALPACA_DAYS if stock else MAX_DAYS
     if interval not in limits or symbol.lower().endswith(".csv"):
         return start, None
-    earliest = (pd.Timestamp.now() - pd.Timedelta(days=limits[interval])).strftime("%Y-%m-%d")
+    days = limits[interval] * (4 if (is_crypto(symbol) or stock) and strategies <= FEW_STRATEGIES else 1)
+    earliest = (pd.Timestamp.now() - pd.Timedelta(days=days)).strftime("%Y-%m-%d")
+    if symbol == GOLD and earliest <= GOLD_FROM:
+        return (start, None) if start >= GOLD_FROM else (
+            GOLD_FROM, f"{symbol}: starts on {GOLD_FROM}, because it traded too little before then to be reliable.")
     if start >= earliest:
         return start, None
-    if is_crypto(symbol):
-        return earliest, f"{symbol}: {interval} bars are limited to {limits[interval]} days to keep runs quick, so it starts on {earliest}."
-    return earliest, f"Yahoo only keeps {limits[interval] + 1} days of {interval} bars, so this run starts on {earliest}."
+    if is_crypto(symbol) or stock:
+        return earliest, f"{symbol}: {interval} bars are limited to {days} days to keep runs quick, so it starts on {earliest}."\
+            + ("" if strategies <= FEW_STRATEGIES else f" Pick {FEW_STRATEGIES} strategies or fewer to go back {4 * days} days.")
+    return earliest, f"Yahoo only keeps {limits[interval] + 1} days of {interval} bars, so this run starts on {earliest}."\
+        + (f" To go back years, add free Alpaca keys to {alpaca.KEYS} (see README)." if alpaca.covers(symbol, interval) else "")
+
+
+def _gold_open(index):
+    """Hours the gold market trades: Sunday 18:00 to Friday 17:00, New York time."""
+    t = index.tz_localize("UTC").tz_convert("America/New_York")
+    return ~((t.day_of_week == 5) | ((t.day_of_week == 4) & (t.hour >= 17)) | ((t.day_of_week == 6) & (t.hour < 18)))
+
+
+def _use_alpaca(symbol, interval):
+    try:
+        return alpaca.covers(symbol, interval) and alpaca.keys() is not None
+    except alpaca.AlpacaError as e:
+        raise DataError(str(e)) from e
+
+
+def price_warning(symbol, interval):
+    """Yahoo's daily currency closes are taken at a different time than the high and low."""
+    if symbol.endswith("=X") and interval in ("1d", "1wk", "1mo"):
+        return ("Yahoo's daily currency prices are unreliable: the close doesn't match the day's high and low, "
+                "which makes reversal rules look better than they are. Use 1 hour bars instead.")
+    return ""
 
 
 def _suggest(ticker):
@@ -192,12 +233,27 @@ def load_prices(ticker, start, end="", interval="1d"):
     elif is_crypto(ticker):
         step = pd.Timedelta(seconds=binance.STEP[interval])
         early = pd.Timestamp(start) - (pd.Timedelta(days=WARMUP_DAYS[interval]) if interval in WARMUP_DAYS
-                                       else CRYPTO_WARMUP_BARS * step)
+                                       else max(CRYPTO_WARMUP_BARS * step,
+                                                pd.Timedelta(days=CRYPTO_WARMUP_DAYS if interval != "1m" else 0)))
         try:
             d = binance.load(ticker, interval, early, CACHE)
         except binance.BinanceError as e:
             raise DataError(f"{e} For prices without order flow, use {ticker[:-4]}-USD instead.") from e
+        if d.empty:
+            raise DataError(f"Binance has no prices for {ticker} in these dates")
         d.index.name = "date UTC"
+        if ticker == GOLD and interval[-1] in "mh":
+            d = d[(d.index >= GOLD_FROM) & _gold_open(d.index)]
+        if end:
+            d = d[d.index < pd.Timestamp(end)]
+    elif _use_alpaca(ticker, interval):
+        try:            # 60 calendar days hold about 1,100 fifteen-minute bars for warm-up
+            d = alpaca.load(ticker, interval, pd.Timestamp(start) - pd.Timedelta(days=60), CACHE)
+        except alpaca.AlpacaError as e:
+            raise DataError(str(e)) from e
+        if d.empty:
+            raise DataError(f"Alpaca has no prices for {ticker}. Check the ticker.{_suggest(ticker)}")
+        d.index.name = f"date {alpaca.ZONE}"
         if end:
             d = d[d.index < pd.Timestamp(end)]
     else:
@@ -252,7 +308,7 @@ def symbol_loader(start, end, interval):
 
     def get(index, ticker):
         if ticker not in loaded:
-            name = resolve(ticker)[0]
+            name = resolve(ticker, interval)[0]
             loaded[ticker] = load_prices(name, limit_start(start, interval, name)[0], end, interval)["close"]
         s = _same_clock(loaded[ticker], index) if interval[-1] in "mh" else loaded[ticker]
         return s.reindex(index.astype(s.index.dtype), method="ffill").set_axis(index)

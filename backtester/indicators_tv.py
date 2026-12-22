@@ -675,6 +675,44 @@ def prev_session_low(d):
     return _previous_session(d.low, d, "min")
 
 
+@indicator
+def session_open(d):
+    """First price of the current session"""
+    return d.open.groupby(_session(d)).transform("first") if _intraday(d) else d.open
+
+
+@indicator
+def session_end(d):
+    """True near the close of the session, so a trade can be closed the same day"""
+    if not _intraday(d):
+        return pd.Series(True, index=d.index)
+    # The usual session length comes from the five sessions before this one.
+    key = _session(d)
+    number = d.close.groupby(key).cumcount()
+    usual = d.close.groupby(key).size().shift().rolling(5, min_periods=1).max()
+    return number >= usual.reindex(key).set_axis(d.index) - 2
+
+
+def _daily_close(d):
+    return d.close.groupby(_session(d)).last() if _intraday(d) else d.close
+
+
+@indicator
+def daily_sma(d, n=20):
+    """Average close of the last n finished sessions, on any bar size"""
+    average = _daily_close(d).rolling(n).mean().shift()
+    return average.reindex(_session(d)).set_axis(d.index) if _intraday(d) else average
+
+
+@indicator
+def daily_change(d, n=28):
+    """Percent change from the close n sessions ago, on any bar size"""
+    if n < 1:
+        raise ValueError("n must be at least 1")
+    before = _daily_close(d).shift(n)
+    return 100 * (d.close / (before.reindex(_session(d)).set_axis(d.index) if _intraday(d) else before) - 1)
+
+
 def _profile(low, high, volume, rows, area):
     """(point of control, value area high, value area low) of one session."""
     bottom, top = low.min(), high.max()
@@ -868,7 +906,7 @@ def tweezer_top(d, tolerance=0.1):
 
 
 GROUPS = {
-    "Moving averages": "sma ema wma smma dema tema hma vwma vwap session_vwap vwap_upper vwap_lower lsma alma kama mcginley",
+    "Moving averages": "sma daily_sma ema wma smma dema tema hma vwma vwap session_vwap vwap_upper vwap_lower lsma alma kama mcginley",
     "Trend": "supertrend supertrend_up psar ichimoku_conversion ichimoku_base ichimoku_span_a ichimoku_span_b adx "
              "plus_di minus_di aroon_up aroon_down vortex_plus vortex_minus alligator_jaw alligator_teeth alligator_lips "
              "linreg_slope choppiness mass_index",
@@ -879,7 +917,7 @@ GROUPS = {
                                "dc_lower dc_mid hist_vol rel_volatility chandelier_long chandelier_short",
     "Volume": "obv mfi adl cmf chaikin_osc force_index ease_of_movement pvt volume_osc rvol klinger klinger_signal",
     "Order flow (crypto)": "delta delta_percent delta_sum cvd big_buy big_sell absorbed_buying absorbed_selling",
-    "Levels": "prev_session_high prev_session_low svp_poc svp_vah svp_val pivot pivot_r1 pivot_s1 pivot_r2 pivot_s2 fractal_high fractal_low",
+    "Levels": "session_open session_end daily_change prev_session_high prev_session_low svp_poc svp_vah svp_val pivot pivot_r1 pivot_s1 pivot_r2 pivot_s2 fractal_high fractal_low",
     "Candle patterns": "doji dragonfly_doji gravestone_doji hammer hanging_man inverted_hammer shooting_star "
                        "bullish_engulfing bearish_engulfing bullish_harami bearish_harami piercing_line dark_cloud_cover "
                        "morning_star evening_star three_white_soldiers three_black_crows marubozu_up marubozu_down "

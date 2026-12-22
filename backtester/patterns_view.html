@@ -1,0 +1,60 @@
+<div id="patPage" hidden>
+<section class="card"><form id="pf"><div class="row">
+<label>Symbol<input id="p_symbol" required autocomplete="off" spellcheck="false" placeholder="e.g. AAPL" style="width:150px;font-weight:600;text-transform:uppercase"></label>
+<label>Bars<select id="p_interval"><option value="5m">5 minutes</option><option value="15m">15 minutes</option><option value="1h">1 hour</option><option value="1d">1 day</option></select></label>
+<label>Show<select id="p_show"><option value="150">Last 150 bars</option><option value="300">Last 300 bars</option><option value="600">Last 600 bars</option></select></label>
+<button class="go" id="p_go">Find patterns</button></div>
+<p class="msg" id="p_err" role="alert" style="margin:0"></p><p class="sub" id="p_busy" role="status"></p></form></section>
+<div id="p_out" hidden>
+<section class="card"><h2 id="p_nowT"></h2><p class="sub" id="p_nowP"></p><dl id="p_now"></dl><p class="msg" id="p_sum"></p></section>
+<section class="card"><h2>Patterns on the chart</h2><p class="sub" id="p_cP"></p><div class="legend" id="p_lg"></div><div class="plot" id="p_c1"></div></section>
+<section class="card"><h2>Still forming</h2><p class="sub">These aren't patterns yet. They count only if a bar closes past the trigger price.</p><div class="scroll"><table id="p_form"></table></div><p id="p_formN"></p></section>
+<section class="card"><h2>Patterns found</h2><p class="sub">Chart patterns in the bars shown, and candle patterns from the last 10 bars. Select a chart pattern to draw it.</p><div class="scroll" style="max-height:380px;overflow:auto"><table id="p_ev"></table></div></section>
+<section class="card"><h2>Where price could go next</h2><p class="sub" id="p_simP"></p><div class="legend" id="p_lg2"></div><div class="plot" id="p_c2"></div><p id="p_simS"></p><div class="scroll"><table id="p_best"></table></div></section>
+<section class="card"><h2>How often does each pattern work?</h2><p class="sub" id="p_stP">Checking past patterns on several symbols…</p><p id="p_score"></p><div class="scroll"><table id="p_st"></table></div></section>
+<p class="sub" style="margin-top:20px">Estimates come from past prices and are often wrong. They are not advice.</p>
+</div></div>
+<script>
+if(APP){(()=>{
+ const F=["symbol","interval","show"],KEY="patterns",w=k=>$("p_"+k);let D=null,ST=null,PICK=null,busy=false,stKey="";
+ let saved={};try{saved=JSON.parse(localStorage.getItem(KEY))||{}}catch{}
+ Object.entries({symbol:"AAPL",interval:"1d",show:"300",...saved}).forEach(([k,v])=>{if(F.includes(k))w(k).value=v});
+ const ask=async(url,b)=>{let r;try{r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)})}catch{throw Error("The app isn't responding. Start it again from VS Code with Cmd+Shift+B.")}const j=await r.json();if(!r.ok)throw Error(j.error);return j};
+ const price=v=>v==null?"–":n(v,Math.abs(v)>=10000?0:Math.abs(v)>=10?2:4),sg=(v,d=1)=>(v>0?"+":"")+n(v,d)+"%",dir=s=>s>0?"▲ Up":"▼ Down",pc=v=>v==null?"–":n(v,0)+"%";
+ // Yahoo's times are the exchange's own clock; crypto is UTC. Both arrive as if they were UTC.
+ const when=t=>new Date(t).toLocaleString([],D.crypto?{month:"short",day:"numeric",...(D.interval==="1d"?{year:"numeric",timeZone:"UTC"}:{hour:"2-digit",minute:"2-digit"})}:{month:"short",day:"numeric",...(D.interval==="1d"?{year:"numeric"}:{hour:"2-digit",minute:"2-digit"}),timeZone:"UTC"});
+ const row=e=>ST?.rows.find(r=>r.name===e.name&&r.side===e.side),left=(id,k)=>$(id).querySelectorAll(k).forEach(x=>x.classList.add("wrap"));
+ const did=e=>({hit:e.side>0?"Rose first, as expected":"Fell first, as expected",miss:e.side>0?"Fell first instead":"Rose first instead",none:"No clear move",pending:"Too soon to tell"})[e.outcome];
+ function show(){if(!D)return;const x=D,last=x.close.at(-1),m=x.similar,charts=x.events.filter(e=>e.group==="Chart"),open=x.events.filter(e=>e.outcome==="pending");
+  if(PICK==null||!charts.includes(PICK))PICK=charts.at(-1)||null;
+  w("nowT").textContent=`${x.symbol} at ${price(last)}`;w("nowP").textContent=`Up to the last finished bar, ${when(x.times.at(-1))}${x.crypto&&x.interval!=="1d"?" your time":""}.${x.note?" "+x.note:""}`;
+  const tile=(k,v,s)=>{const d=el("div");d.append(el("dt",k),el("dd",v),el("dt",s));return d},c=open.filter(e=>e.group==="Chart").at(-1),f=x.forming;
+  w("now").replaceChildren(tile("Trend",x.trend==null?"–":x.trend>0?"Up":x.trend<0?"Down":"Sideways","over the last 50 bars"),tile("Latest signal",c?dir(c.side):"None",c?c.name:"no chart pattern in play"),tile("Forming",f.length||"None",f.length?f.map(q=>q.name).join(", "):"nothing to watch"),...(m?[tile("Similar past charts",pc(m.up)+" rose",`usual is ${pc(m.usual)}`),tile(`Likely range, ${m.bars} bars`,`${price(m.low.at(-1))} – ${price(m.high.at(-1))}`,`held ${pc(m.score.inside)} of the time`)]:[]));
+  const edge=open.map(e=>[e,row(e)]).filter(q=>q[1]?.verdict.startsWith("Works")),sim=m?.score.better;
+  w("sum").textContent=!ST?"":edge.length?`${edge.map(([e,r])=>`${e.name} (${e.side>0?"up":"down"}): price moved the expected way first ${pc(r.rate)} of the time, against ${pc(r.usual)} usually`).join(". ")}.`:sim?"No pattern in play has a proven edge. The similar-charts method has beaten a simple guess on this symbol, so its direction carries some weight.":"There is no reliable direction signal right now. The likely range is the more dependable part.";
+  const dates=x.times.map(t=>x.interval==="1d"?new Date(t).toISOString().slice(0,10):when(t)),ls=PICK?[{p:PICK.points,c:"var(--strat)"},{p:PICK.line,c:"var(--hold)"}]:[];
+  w("cP").textContent=charts.length?"Triangles mark the bar where a pattern completed. The drawn pattern is the one selected in the list below.":"No chart patterns completed in these bars. Try showing more bars.";
+  legend("p_lg",[...(PICK?[["var(--strat)",PICK.name],["var(--hold)","Trigger line"]]:[]),["var(--in)","Expected up","▲"],["var(--out)","Expected down","▼"]]);
+  chart("p_c1",dates,[{n:"Close",c:"var(--ink2)",v:x.close}],v=>price(v),{h:400,label:"Price with chart patterns",candles:x,lines:ls,marks:charts.map(e=>({i:e.i,v:e.side>0?x.low[e.i]:x.high[e.i],up:e.side>0,flip:true,t:`${e.name}: ${did(e).toLowerCase()}`}))});
+  const est=(name,s)=>{const r=ST?.rows.find(q=>q.name===name&&q.side===s);return r?.estimate==null?"–":`${n(r.estimate,0)}% (usual ${n(r.usual,0)}%)`};
+  w("form").hidden=!f.length;w("formN").textContent=f.length?"":"Nothing is forming on the last bar.";
+  if(f.length)table(w("form"),["Pattern","Goes up if it closes above","Chance it keeps rising","Goes down if it closes below","Chance it keeps falling","Bars left"],f.map(q=>[q.name,price(q.up),q.up==null?"–":est(q.name,1),price(q.down),q.down==null?"–":est(q.name,-1),q.left]));
+  const ev=x.events.toReversed();table(w("ev"),["Pattern","When","Expected","Price then","Estimated chance","Usual","What happened"],ev.map(e=>{let b=e.name;if(e.group==="Chart"){b=el("button",e.name);b.setAttribute("aria-label","Draw "+e.name);b.onclick=()=>{PICK=e;show();w("c1").scrollIntoView({behavior:"smooth",block:"center"})}}const r=row(e);return[b,when(x.times[e.i]),dir(e.side),price(e.price),pc(r?.estimate),pc(r?.usual),did(e)]}),ev.indexOf(PICK));
+  if(m){const B=60,h=x.close.slice(-B),pad=Array(h.length-1).fill(null),N=dates.slice(-B).concat(m.middle.map((_,i)=>`${i+1} bar${i?"s":""} ahead`)),j=v=>[...pad,last,...v];
+   w("simP").textContent=`The app found the ${m.count} past stretches of ${x.symbol} shaped most like the last ${m.window} bars, and shows what came after them. Eight in ten should end between the outer lines.`;
+   legend("p_lg2",[["var(--ink2)","Price"],["var(--strat)","Middle outcome"],["var(--hold)","Likely range (8 in 10)"]]);
+   chart("p_c2",N,[{n:"Price",c:"var(--ink2)",v:[...h,...m.middle.map(()=>null)]},{n:"High end",c:"var(--hold)",v:j(m.high)},{n:"Middle",c:"var(--strat)",v:j(m.middle)},{n:"Low end",c:"var(--hold)",v:j(m.low)}],v=>price(v),{h:260,label:"Possible price range ahead",ahead:h.length-1,even:true});
+   const s=m.score;w("simS").textContent=`Tested on ${s.count} past dates using only what was known then: the direction was right ${pc(s.right)} of the time, against ${pc(s.simple)} for a simple guess. ${s.better?"That is better than luck would explain.":"That is not a reliable edge."} Price ended inside the range ${pc(s.inside)} of the time.`;
+   table(w("best"),["Closest past matches","Similarity",`Next ${m.bars} bars`],m.best.map(b=>[when(b.when),pc(b.like),sg(b.move)]))}
+  else{w("simP").textContent="There isn't enough history for this symbol and bar size.";w("simS").textContent="";w("best").replaceChildren();w("c2").replaceChildren();w("lg2").replaceChildren()}
+  if(ST){w("stP").textContent=`Measured since ${new Date(ST.since).toLocaleDateString()} on ${ST.symbols.join(", ")}. "Worked" means price moved 2 typical bars (ATR) the expected way before moving 2 the other way, within ${ST.horizon} bars. "Usual" is how often ordinary bars in the same trend did that. Only a clear, steady gap counts.`;
+   const s=ST.score;w("score").textContent=s?`Prediction test: the app learned from the older 70%, then called the direction of ${n(s.count,0)} later patterns. It was right ${n(s.right,1)}% of the time. Always saying "${s.always}" was right ${n(s.simple,1)}%. ${s.better?"The patterns added something.":"So the patterns added no reliable edge."}`:"";
+   table(w("st"),["Pattern","Expected","Verdict","Worked","Usual","Cases"],ST.rows.map(r=>{const q=el("div");q.append(el("div",r.name));if(r.about)q.append(el("small",r.about));return[q,r.side?dir(r.side):"Either",r.verdict,pc(r.rate),pc(r.usual),n(r.count,0)]}));left("p_st","td:nth-child(-n+3)")}}
+ async function load(){if(busy)return;busy=true;w("go").disabled=true;w("err").textContent="";const q=Object.fromEntries(F.map(k=>[k,w(k).value.trim()]));try{localStorage.setItem(KEY,JSON.stringify(q))}catch{}
+  w("busy").textContent="Looking for patterns…";
+  try{D=await ask("/patterns",q);PICK=null;w("out").hidden=false;const k=[D.symbol,q.interval].join();if(k!==stKey){ST=null;w("st").replaceChildren();w("score").textContent="";w("stP").textContent="Checking past patterns on several symbols. The first time can take half a minute…"}show();w("busy").textContent="";
+   if(k!==stKey){try{ST=await ask("/pattern_study",q);stKey=k;show()}catch(e){w("stP").textContent=e.message}}}catch(e){w("err").textContent=e.message;w("busy").textContent=""}
+  busy=false;w("go").disabled=false}
+ $("pf").onsubmit=e=>{e.preventDefault();load()};PAGES.patterns={box:$("patPage"),open:()=>D?show():load(),draw:show};
+})()}
+</script>

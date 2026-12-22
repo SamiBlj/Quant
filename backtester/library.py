@@ -38,7 +38,35 @@ SCALPING = [
            "crosses_below(close, svp_vah()) and close > svp_poc()", "close < svp_poc()", 60),
 ]
 
+# Three approaches that suit different markets. Long only, textbook settings.
+SYSTEM = [
+    # Quiet market, then a strong bar to a new 20-bar high. Out when momentum fades.
+    _s("Three-part system", "Volatility breakout",
+       "prev(percent_rank(bb_width(20, 2), 100)) < 30 and close > prev(dc_upper(20)) and high - low > prev(atr(14))",
+       "close < ema(20)", sell_at="prev(chandelier_long(22, 3))"),
+    # Sharp dip, only inside a long-term uptrend and only when no strong trend is running.
+    _s("Three-part system", "Filtered mean reversion",
+       "rsi(2) < 10 and close > sma(200) and adx(14) < 25", "close > sma(5) or close < sma(200)", max_hold_bars=10),
+    # Everything must agree before entry; a stop 3 ATR below the recent high decides the exit.
+    _s("Three-part system", "Disciplined trend following",
+       "ema(20) > ema(50) and close > sma(200) and adx(14) > 20 and close > prev(dc_upper(20))",
+       "ema(20) < ema(50)", sell_at="prev(chandelier_long(22, 3))"),
+]
+
+# For 5 minute to 1 hour bars. Picked from 27 variations on 2019-2023 crypto prices, then
+# checked once on 2024-2026. They trade rarely on purpose: costs sink most short-bar rules.
+SHORT_BARS = [
+    # In an uptrend, buy when price rises half of yesterday's range above today's open.
+    _s("Short timeframes (few trades)", "Day breakout in an uptrend",
+       "close > session_open() + 0.5 * (prev_session_high() - prev_session_low()) and close > daily_sma(20) "
+       "and not session_end()", "session_end()"),
+    _s("Short timeframes (few trades)", "4-week momentum hold", "daily_change(28) > 2", "daily_change(28) < -2"),
+]
+
 LIBRARY = [
+    *SHORT_BARS,
+    {"style": "Three-part system", "name": "Three-part system (all combined)", "parts": SYSTEM},
+    *SYSTEM,
     # Follow the trend
     _s("Trend following", "SMA 50/200 cross", "sma(50) > sma(200)", "sma(50) < sma(200)"),
     _s("Trend following", "EMA 9/21 cross", "ema(9) > ema(21)", "ema(9) < ema(21)"),

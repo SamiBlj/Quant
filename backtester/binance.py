@@ -11,7 +11,7 @@ import pandas as pd
 import requests
 
 URL = "https://data-api.binance.vision/api/v3/klines"
-INTERVALS = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "1d": "1d", "1wk": "1w", "1mo": "1M"}
+INTERVALS = {"1s": "1s", "1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "1d": "1d", "1wk": "1w", "1mo": "1M"}
 STEP = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "1d": 86400, "1wk": 7 * 86400, "1mo": 28 * 86400}
 FIRST = pd.Timestamp("2017-08-17")      # Binance's first day
 PAGE = 1000
@@ -55,18 +55,30 @@ def _fetch(symbol, interval, start):
     return d
 
 
+def last_seconds(symbol, count=900):
+    """[second, last price, dollars bought, dollars sold, trades] for each recent finished second."""
+    now = int(time.time() * 1000)
+    # Row fields: 0 open time, 4 close, 6 close time, 7 dollar volume, 8 trades, 10 dollars bought by aggressive buyers
+    return [[k[0] // 1000, float(k[4]), float(k[10]), float(k[7]) - float(k[10]), int(k[8])]
+            for k in _page(symbol, "1s", now - count * 1000) if k[6] < now and k[8]]
+
+
 def load(symbol, interval, start, cache):
     """Bars since `start`. Keeps a copy on disk and only downloads what is new."""
     start = max(pd.Timestamp(start), FIRST)
     file = Path(cache) / f"binance_{symbol}_{interval}.csv"
+    since = file.with_suffix(".since")          # a coin may have listed later than we asked for
     have = pd.read_csv(file, index_col=0, parse_dates=True).astype(float) if file.exists() else None
     if have is not None and len(have):
         have.index = have.index.astype("datetime64[s]")
-        if have.index[0] > start + pd.Timedelta(seconds=2 * STEP[interval]):
+        asked = pd.Timestamp(since.read_text()) if since.exists() else have.index[0]
+        if asked > start + pd.Timedelta(seconds=2 * STEP[interval]):
             have = None                 # need older bars than we kept
     try:
         if have is None or not len(have):
             d = _fetch(symbol, interval, start)
+            file.parent.mkdir(exist_ok=True)
+            since.write_text(str(start))
         elif time.time() - have.index[-1].timestamp() < 2 * STEP[interval]:
             d = have                    # nothing newer has finished
         else:

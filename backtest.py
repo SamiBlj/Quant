@@ -21,7 +21,7 @@ from backtester.library import LIBRARY
 from backtester.rules import RuleError
 
 GENERAL = {"tickers": [], "start": "2015-01-01", "end": "", "interval": "1d", "train_pct": 70}
-RISK = {"position_pct", "stop_loss_pct", "take_profit_pct", "trailing_stop_pct", "max_hold_bars"}
+RISK = set(engine.RISK)
 INTERVALS = ("1m", "5m", "15m", "30m", "1h", "1d", "1wk", "1mo")
 
 
@@ -68,11 +68,14 @@ def check(general, base, strategies):
     for i, st in enumerate(strategies, 1):
         st.setdefault("name", f"Strategy {i}")
         where = f"strategy '{st['name']}'"
-        check_keys(st, {"name", "style", "about", "params", *engine.RULES, *engine.LEVELS, *RISK}, where)
+        check_keys(st, {"name", "style", "about", "parts", "params", *engine.RULES, *engine.LEVELS, *RISK}, where)
         if st["name"] in names:
             raise ConfigError(f"Two strategies are called '{st['name']}'")
         names.add(st["name"])
-        if not (st.get("buy") or st.get("short") or st.get("buy_at")):
+        if st.get("parts"):
+            # Checks each part too; their own limits are applied when they run.
+            check(general, base, st["parts"])
+        elif not (st.get("buy") or st.get("short") or st.get("buy_at")):
             raise ConfigError(f"{where} needs a buy rule, a buy_at price or a short rule")
         if st.get("short") and (st.get("buy_at") or st.get("sell_at")):
             raise ConfigError(f"{where}: buy_at and sell_at can't be combined with short")
@@ -127,27 +130,30 @@ def run_all(general, base, strategies, sources):
     symbol = data.symbol_loader(general["start"], general["end"], general["interval"])
     results, errors = [], []
     for typed in general["tickers"]:
-        ticker, note = data.resolve(typed)
+        ticker, note = data.resolve(typed, general["interval"])
         notes += [note] if note else []
         if any(ticker == r[0] for r in results):
             continue
         try:
-            begin, note = data.limit_start(general["start"], general["interval"], ticker)
+            begin, note = data.limit_start(general["start"], general["interval"], ticker, len(strategies))
             notes += [note] if note and note not in notes else []
             d = data.load_prices(ticker, begin, general["end"], general["interval"])
             d = data.add_extra(d, ticker, sources)
+            warning = data.price_warning(ticker, general["interval"])
+            notes += [f"{ticker}: {warning}"] if warning else []
             if not d["volume"].sum() > 0:
                 notes.append(f"{ticker}: there is no volume data, so volume strategies (including SVP HD) make no trades.")
             start = int(d.index.searchsorted(pd.Timestamp(begin)))
             split = start + int((len(d) - start) * general["train_pct"] / 100)
-            runs, skipped = [], []
+            runs, skipped, shown = [], [], (*engine.RULES, *engine.LEVELS, *engine.RISK)
             has_flow = "buy_volume" in d or "delta" in d
             for st in strategies:
                 if not has_flow and uses_flow(st):
                     skipped.append(st["name"])
                     continue
                 r = engine.run_strategy(d, st, st["settings"], start, symbol, general["train_pct"])
-                r["rules"] = {k: v for k, v in st.items() if k in (*engine.RULES, *engine.LEVELS, *RISK) and v}
+                r["rules"] = {p["name"]: "; ".join(f"{k.replace('_', ' ')}: {p[k]}" for k in shown if p.get(k))
+                              for p in st["parts"]} if st.get("parts") else {k: v for k, v in st.items() if k in (*engine.RULES, *engine.LEVELS, *RISK) and v}
                 r["style"] = st.get("style", "Your strategies")
                 runs.append(r)
             if skipped:

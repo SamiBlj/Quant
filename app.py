@@ -15,12 +15,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pandas as pd
 
 import backtest
-from backtester import data, engine, flow, report, scalp
+from backtester import alpaca, binance, data, engine, flow, patterns, report, scalp
 from backtester.indicators import INDICATORS
 from backtester.indicators_tv import GROUPS
 from backtester.library import LIBRARY
 from backtester.rules import RuleError, evaluate, level
 
+PATTERNS_FROM = "2012-01-01"
+# The patterns page measures a symbol together with others of its kind, to get enough cases.
+PATTERN_GROUPS = [
+    (lambda s: s == data.GOLD, ["SI=F", "HG=F", "PL=F"]),
+    (data.is_crypto, ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "SOLUSDT", "LTCUSDT"]),
+    (lambda s: s.endswith(("=F", "=X")), ["GC=F", "SI=F", "PL=F", "HG=F", "ES=F", "NQ=F", "YM=F"]),
+    (lambda s: True, ["AAPL", "MSFT", "NVDA", "AMZN", "TSLA", "JPM", "XOM", "JNJ", "KO", "WMT", "SPY", "QQQ"]),
+]
 INTERVAL_NAMES = {"1m": "1 minute", "5m": "5 minutes", "15m": "15 minutes", "30m": "30 minutes", "1h": "1 hour",
                   "1d": "1 day", "1wk": "1 week", "1mo": "1 month"}
 ACCOUNT = ("cash", "position_pct", "slippage_pct", "commission_pct", "commission_flat")
@@ -53,6 +61,7 @@ class Backend:
     """Holds config.toml's settings and the latest results."""
 
     def __init__(self, config="config.toml"):
+        self.studies = {}
         args = argparse.Namespace(config=config, start=None, end=None, interval=None, ticker=None,
                                   buy=None, short=None, library=True)
         self.general, self.base, strategies, self.sources = backtest.load_config(args)
@@ -106,14 +115,14 @@ class Backend:
             level(st.get(rule), d, st.get("params"), other)
         return {"ok": True}
 
-    def _crypto(self, req):
+    def _crypto(self, req, strategies=99):
         symbol, interval = f"{req['coin']}USDT", req["interval"]
         percent, cost = float(req["percent"]), float(req["cost"])
         if req["coin"] not in data.COINS or interval not in ("1m", "5m", "15m", "1h"):
             raise backtest.ConfigError("Unknown coin or bar size")
         if not 90 <= percent < 100 or not 0 <= cost <= 2:
             raise backtest.ConfigError("Cost per side must be between 0 and 2 percent")
-        start, _ = data.limit_start("2017-01-01", interval, symbol)
+        start, _ = data.limit_start("2017-01-01", interval, symbol, strategies)
         with self.lock:
             d = data.load_prices(symbol, start, "", interval)
         return symbol, d, int(d.index.searchsorted(pd.Timestamp(start))), percent, cost
@@ -128,8 +137,55 @@ class Backend:
         return report._clean({**out, "vwap": vwap.tolist(), "now": scalp.now(d, cost), "book": scalp.order_book(symbol)})
 
     def scalp(self, req):
-        _, d, start, _, cost = self._crypto(req)
+        _, d, start, _, cost = self._crypto(req, 1)        # one longer test, not repeated on refresh
         return report._clean(scalp.test(d, start, cost))
+
+    def seconds(self, req):
+        """The last 15 minutes, second by second, to start the live panel with."""
+        if req["coin"] not in data.COINS:
+            raise backtest.ConfigError("Unknown coin")
+        try:
+            return {"rows": binance.last_seconds(f"{req['coin']}USDT")}
+        except binance.BinanceError as e:
+            raise data.DataError(str(e)) from e
+
+    def _prices(self, symbol, interval, strategies=99):
+        start, note = data.limit_start(PATTERNS_FROM, interval, symbol, strategies)
+        with self.lock:
+            d = data.load_prices(symbol, start, "", interval)
+        return d, int(d.index.searchsorted(pd.Timestamp(start))), note
+
+    def _pattern_symbol(self, req):
+        if req["interval"] not in ("5m", "15m", "1h", "1d"):
+            raise backtest.ConfigError("Unknown bar size")
+        names = req["symbol"].split()
+        if len(names) != 1:
+            raise backtest.ConfigError("Enter one symbol, for example AAPL")
+        return data.resolve(names[0], req["interval"])
+
+    def patterns(self, req):
+        """The patterns page: what is on the chart now, and the range ahead."""
+        symbol, note = self._pattern_symbol(req)
+        d, start, _ = self._prices(symbol, req["interval"], 1)
+        out = patterns.view(d, start, min(max(int(req["show"]), 100), 1000))
+        return report._clean({**out, "symbol": symbol, "interval": req["interval"], "note": " ".join(x for x in (note, data.price_warning(symbol, req["interval"])) if x),
+                              "crypto": data.is_crypto(symbol)})
+
+    def pattern_study(self, req):
+        """How often each pattern worked, on this symbol and a group like it."""
+        symbol, _ = self._pattern_symbol(req)
+        group = next(g for test, g in PATTERN_GROUPS if test(symbol))
+        names, key = list(dict.fromkeys([symbol, *group])), (symbol, req["interval"], pd.Timestamp.now().date())
+        if key not in self.studies:
+            tables = {}
+            for k in names:
+                try:
+                    tables[k] = self._prices(k, req["interval"], 1 if k == symbol else 99)[:2]
+                except data.DataError:
+                    if k == symbol:
+                        raise           # the others only add evidence, so one missing is fine
+            self.studies[key] = report._clean(patterns.study(tables))
+        return self.studies[key]
 
     def save(self, _):
         if not self.latest:
@@ -139,7 +195,8 @@ class Backend:
 
 def make_handler(backend, hosts):
     routes = {"/run": backend.run, "/check": backend.check_strategy, "/save": backend.save,
-              "/flow": backend.flow, "/scalp": backend.scalp}
+              "/flow": backend.flow, "/scalp": backend.scalp, "/seconds": backend.seconds,
+              "/patterns": backend.patterns, "/pattern_study": backend.pattern_study}
 
     class Handler(BaseHTTPRequestHandler):
         def reply(self, status, body, kind):
@@ -198,6 +255,8 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-open", action="store_true")
     args = ap.parse_args()
+    if not alpaca.KEYS.exists():
+        alpaca.KEYS.write_text(alpaca.TEMPLATE, encoding="utf-8")
     try:
         backend = Backend()
     except backtest.ConfigError as e:

@@ -8,6 +8,7 @@
 <button class="go" id="w_go">Update</button><label class="check" style="padding-bottom:9px"><input type="checkbox" id="w_auto">Update every 30 seconds</label></div>
 <p class="sub">Cost per side is your exchange fee plus slippage. Binance's standard spot fee has been about 0.1%; enter your own rate.</p>
 <p class="msg" id="w_err" role="alert" style="margin:0"></p><p class="sub" id="w_busy" role="status"></p></form></section>
+<div id="livebox"></div>
 <div id="w_out" hidden>
 <section class="card"><h2 id="w_nowT"></h2><p class="sub" id="w_nowP"></p><dl id="w_now"></dl><p id="w_cost_note" class="msg"></p></section>
 <section class="card"><h2>Price, VWAP and big orders</h2><p class="sub">Each triangle is a bar with unusually large net buying or selling. An outlined triangle was absorbed: price closed the other way. Dashed lines are nearby levels.</p><div class="legend" id="w_lg"></div><div class="plot" id="w_c1"></div></section>
@@ -51,7 +52,6 @@ if(APP){(()=>{
    if(k!==scKey){try{SC=await ask("/scalp",q);scKey=k;scalps()}catch(e){w("scP").textContent=e.message}}}catch(e){w("err").textContent=e.message;w("busy").textContent=""}
   busy=false;w("go").disabled=false}
  $("ff").onsubmit=e=>{e.preventDefault();load()};setInterval(()=>{if(w("auto").checked&&!$("flowPage").hidden&&!document.hidden)load()},30000);
- const nav=()=>{const f=location.hash==="#scalping";$("flowPage").hidden=!f;$("btPage").hidden=f;$("nav").querySelectorAll("a").forEach(a=>a.getAttribute("href")===(f?"#scalping":"#backtest")?a.setAttribute("aria-current","page"):a.removeAttribute("aria-current"));if(f){if(D)show();else load()}else if(DATA)draw()};
- $("nav").hidden=false;addEventListener("hashchange",nav);let z;addEventListener("resize",()=>{clearTimeout(z);z=setTimeout(show,120)});nav();
+ PAGES.scalping={box:$("flowPage"),open:()=>D?show():load(),draw:show};
 })()}
 </script>

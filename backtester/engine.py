@@ -11,7 +11,7 @@ strategy is assumed to buy first and then sell, which is the worse outcome.
 """
 import itertools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
@@ -20,7 +20,9 @@ from .rules import RuleError, evaluate, level, peeks_ahead
 
 RULES = ("buy", "sell", "short", "cover")
 LEVELS = ("buy_at", "sell_at")
+RISK = ("position_pct", "stop_loss_pct", "take_profit_pct", "trailing_stop_pct", "max_hold_bars")
 MAX_COMBOS = 500
+FEW = "Only {} completed trades. Under about 30, luck can easily explain the result."
 
 
 @dataclass
@@ -165,6 +167,9 @@ def _combos(params):
 def run_strategy(d, strat, s, start, symbol, train_pct=70):
     """Backtest one strategy. If params contain lists, pick values on the first
     part of the period and check them on the part they never saw."""
+    if strat.get("parts"):
+        return _run_parts(d, strat, s, start, symbol)
+
     def signals(params):
         return {**{k: evaluate(strat.get(k), d, params, symbol) for k in RULES},
                 **{k: level(strat.get(k), d, params, symbol) for k in LEVELS}}
@@ -195,11 +200,28 @@ def run_strategy(d, strat, s, start, symbol, train_pct=70):
             warnings.append(f"The {k} rule uses future prices, so these results are not real. "
                             "Check any indicator you wrote yourself.")
     if m["trades"] < 30:
-        warnings.append(f"Only {m['trades']} completed trades. Under about 30, luck can easily explain the result.")
+        warnings.append(FEW.format(m["trades"]))
     last = {k: bool(sig[k].iloc[-1]) for k in RULES}
     held = trades[-1]["side"] if trades and trades[-1]["exit_i"] is None else 0
     return dict(name=strat["name"], params=params, equity=equity, trades=trades, metrics=m,
                 tuning=tuning, warnings=warnings, status=_status(held, last))
+
+
+def _run_parts(d, strat, s, start, symbol):
+    """Several strategies side by side, each trading its own equal share of the account."""
+    parts = strat["parts"]
+    share = replace(s, cash=s.cash / len(parts))
+    runs = [run_strategy(d, p, replace(share, **{k: p[k] for k in RISK if k in p}), start, symbol) for p in parts]
+    equity = sum(r["equity"] for r in runs)
+    trades = sorted(({**t, "part": r["name"]} for r in runs for t in r["trades"]), key=lambda t: t["entry_i"])
+    m = metrics(equity, trades, s.cash)
+    m["exposure"] /= len(parts)         # share of the money at work, not of the time
+    warnings = [w for r in runs for w in r["warnings"] if "future prices" in w]
+    if m["trades"] < 30:
+        warnings.append(FEW.format(m["trades"]))
+    status = "; ".join(f"{r['name']}: {r['status'][0].lower() + r['status'][1:]}" for r in runs)
+    return dict(name=strat["name"], params={}, equity=equity, trades=trades, metrics=m, tuning=None,
+                warnings=warnings, status=status)
 
 
 def buy_hold_settings(s):

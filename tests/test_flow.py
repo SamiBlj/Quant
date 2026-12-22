@@ -166,3 +166,20 @@ def test_long_runs_are_thinned_for_drawing(server, tmp_path):  # noqa: F811
     n = len(t["dates"])
     assert 2000 < n <= 4000 and len(t["close"]) == len(t["runs"][0]["equity"]) == n
     assert all(0 <= x["a"] < n and (x["b"] is None or x["a"] <= x["b"] < n) for x in t["runs"][0]["trades"])
+
+
+def test_seconds_for_the_live_panel(server, monkeypatch):  # noqa: F811
+    now = int(time.time())
+    row = lambda t, n: [t * 1000, "10", "12", "9", "11", "5", t * 1000 + 999, "55", n, "2", "22", "0"]  # noqa: E731
+    asked = []
+
+    def page(symbol, interval, start):
+        asked.append((symbol, interval, start))
+        return [row(now - 10, 4), row(now - 9, 0), row(now + 5, 3)]
+    monkeypatch.setattr(binance, "_page", page)
+    status, text = server("/seconds", {"coin": "ETH"})
+    assert status == 200 and json.loads(text)["rows"] == [[now - 10, 11, 22, 33, 4]]     # empty and unfinished seconds left out
+    assert asked[0][:2] == ("ETHUSDT", "1s")
+    assert server("/seconds", {"coin": "nope"})[0] == 400
+    page_html = server("/")[1]
+    assert page_html.index('id="livebox"') < page_html.index('id="livePanel"')

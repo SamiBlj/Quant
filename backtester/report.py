@@ -11,7 +11,7 @@ import pandas as pd
 from .indicators import adx, atr, rsi, sma
 
 MAX_POINTS = 4000
-FLOW_VIEW = Path(__file__).with_name("flow_view.html")
+VIEWS = [Path(__file__).with_name(f"{k}_view.html") for k in ("flow", "live", "patterns")]
 TEMPLATE = Path(__file__).with_name("report_template.html")
 
 
@@ -57,7 +57,7 @@ def _trade_rows(d, trades, start, step):
         "entry_date": names[t["entry_i"]], "entry": _num(t["entry"]),
         "exit_date": names[t["exit_i"]] if t["exit_i"] is not None else None, "exit": _num(t["exit"]),
         "shares": _num(t["shares"]), "pnl": _num(t["pnl"], 2),
-        "pct": _num(100 * t["pnl"] / (t["shares"] * t["entry"]), 2), "reason": t["reason"],
+        "pct": _num(100 * t["pnl"] / (t["shares"] * t["entry"]), 2), "reason": t["reason"] + (f" ({t['part']})" if t.get("part") else ""),
     } for t in trades]
 
 
@@ -98,8 +98,9 @@ def page(data=None, app=None):
     def js(v):
         return json.dumps(v, allow_nan=False).replace("<", "\\u003c")
     html = TEMPLATE.read_text(encoding="utf-8")
-    view, code = FLOW_VIEW.read_text(encoding="utf-8").split("<script>", 1) if app else ("", "")
-    html = html.replace("<!--FLOWHTML-->", view).replace("<!--FLOWJS-->", "<script>" + code if app else "")
+    views = [f.read_text(encoding="utf-8").split("<script>", 1) for f in VIEWS] if app else []
+    code = "".join("<script>" + v[1] for v in views) + ("<script>startPages()</script>" if app else "")
+    html = html.replace("<!--FLOWHTML-->", "".join(v[0] for v in views)).replace("<!--FLOWJS-->", code)
     return html.replace("/*DATA*/null", js(data)).replace("/*APP*/null", js(app))
 
 

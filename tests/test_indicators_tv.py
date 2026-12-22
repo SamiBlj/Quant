@@ -7,6 +7,7 @@ import pytest
 from test_backtester import flat, frame, random_prices
 
 import app
+from backtester import engine
 from backtester.indicators import INDICATORS as I
 from backtester.library import LIBRARY
 from backtester.rules import RuleError, evaluate
@@ -148,9 +149,9 @@ def test_new_candles():
 def test_library_rules_all_work_and_have_unique_names():
     assert len({s["name"] for s in LIBRARY}) == len(LIBRARY)
     for s in LIBRARY:
-        assert s.get("buy_at") or any(evaluate(s.get(k), D).any() for k in ("buy", "short")) or "rsi(2) > 90" in s.get("short", "") \
+        assert s.get("parts") or s.get("buy_at") or any(evaluate(s.get(k), D).any() for k in ("buy", "short")) or "rsi(2) > 90" in s.get("short", "") \
             or "squeeze" in s["name"] or "oversold" in s["name"] \
-            or s["style"] in ("Order flow", "Scalping (crypto)"), s["name"]
+            or s["style"] in ("Order flow", "Scalping (crypto)", "Short timeframes (few trades)"), s["name"]
 
 
 def test_unknown_words_still_rejected():
@@ -193,3 +194,29 @@ def test_volume_profile_by_hand():
     assert (get("svp_val"), get("svp_vah")) == (pytest.approx(104), pytest.approx(109))
     d["volume"] = 0.0
     assert I["svp_poc"](d).isna().all()
+
+
+def test_daily_helpers_on_intraday_bars():
+    n = 96 * 10
+    idx = pd.date_range("2024-03-01", periods=n, freq="15min")
+    c = pd.Series(np.arange(1.0, n + 1), index=idx)
+    d = pd.DataFrame({"open": c - .5, "high": c + 1, "low": c - 1, "close": c, "volume": 1.0})
+    closes = [96.0 * k for k in range(1, 11)]
+    i = 96 * 5 + 7                       # eighth bar of day six
+    assert I["session_open"](d).iloc[i] == d.open.iloc[96 * 5]
+    assert I["daily_sma"](d, 3).iloc[i] == np.mean(closes[2:5])
+    assert I["daily_change"](d, 2).iloc[i] == pytest.approx(100 * (c.iloc[i] / closes[3] - 1))
+    ends = np.flatnonzero(I["session_end"](d))
+    assert ends[ends >= 96].tolist() == [96 * k + j for k in range(1, 10) for j in (94, 95)]
+
+
+def test_short_timeframe_strategies_trade_and_close_the_same_day():
+    r = np.random.default_rng(3)
+    idx = pd.date_range("2024-01-01", periods=96 * 90, freq="15min")
+    c = pd.Series(100 * np.exp(np.cumsum(r.normal(2e-5, .003, len(idx)))), index=idx)
+    o = c.shift(1).fillna(100.0)
+    d = pd.DataFrame({"open": o, "high": np.maximum(o, c) * 1.001, "low": np.minimum(o, c) * .999, "close": c, "volume": 1.0})
+    day, hold = [s for s in LIBRARY if s["style"].startswith("Short timeframes")]
+    runs = [engine.run_strategy(d, s, engine.Settings(), 96 * 30, None) for s in (day, hold)]
+    assert all(x["trades"] and not any("future" in w for w in x["warnings"]) for x in runs)
+    assert all(idx[t["entry_i"]].date() == idx[t["exit_i"]].date() for t in runs[0]["trades"] if t["exit_i"] is not None)

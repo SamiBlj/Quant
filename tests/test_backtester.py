@@ -6,6 +6,7 @@ import app
 import backtest
 from backtester import data, engine
 from backtester.indicators import INDICATORS, indicator
+from backtester.library import LIBRARY
 from backtester.rules import RuleError, evaluate, level, peeks_ahead
 
 
@@ -278,3 +279,22 @@ def test_order_price_must_be_known_beforehand():
         assert level(f"prev({bad})", d).notna().any()
     with pytest.raises(RuleError, match="must be a price"):
         level("close > 5", d)
+
+
+def test_combined_system_is_the_sum_of_its_parts():
+    d = random_prices(900, 21)
+    strat = next(s for s in LIBRARY if s.get("parts"))
+    s = engine.Settings(cash=9000, commission_pct=0.1)
+    whole = engine.run_strategy(d, strat, s, 250, None)
+    alone = [engine.run_strategy(d, p, engine.Settings(cash=3000, commission_pct=0.1, max_hold_bars=p.get("max_hold_bars", 0)),
+                                 250, None) for p in strat["parts"]]
+    assert np.allclose(whole["equity"], sum(r["equity"] for r in alone))
+    assert len(whole["trades"]) == sum(len(r["trades"]) for r in alone) > 10
+    assert whole["equity"].iloc[-1] == pytest.approx(9000 + sum(t["pnl"] for t in whole["trades"]))
+    assert whole["metrics"]["exposure"] == pytest.approx(np.mean([r["metrics"]["exposure"] for r in alone]))
+
+
+def test_few_strategies_can_go_back_further_on_crypto():
+    many, few = (data.limit_start("2015-01-01", "15m", "BTCUSDT", k)[0] for k in (6, 5))
+    assert (pd.Timestamp(many) - pd.Timestamp(few)).days == 3 * 270
+    assert data.limit_start("2015-01-01", "15m", "AAPL", 1) == data.limit_start("2015-01-01", "15m", "AAPL", 50)
