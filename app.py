@@ -15,16 +15,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pandas as pd
 
 import backtest
-from backtester import alpaca, binance, data, engine, flow, patterns, report, scalp
+from backtester import alpaca, binance, data, engine, flow, paper, patterns, report, scalp
 from backtester.indicators import INDICATORS
 from backtester.indicators_tv import GROUPS
 from backtester.library import LIBRARY
 from backtester.rules import RuleError, evaluate, level
 
 PATTERNS_FROM = "2012-01-01"
+# Days of history for readings that refresh often or combine several symbols.
+RECENT = {"1m": 20, "5m": 90, "15m": 270, "1h": 1080}
 # The patterns page measures a symbol together with others of its kind, to get enough cases.
 PATTERN_GROUPS = [
     (lambda s: s == data.GOLD, ["SI=F", "HG=F", "PL=F"]),
+    (lambda s: s in ("XAUUSD", "XAGUSD"), ["XAUUSD", "XAGUSD"]),
+    (lambda s: s in ("US500", "US100"), ["US500", "US100"]),
+    (lambda s: s in data.SPOT and s not in ("USOIL", "UKOIL"), ["EURUSD", "GBPUSD", "USDJPY"]),
+    (lambda s: s in data.SPOT, []),
     (data.is_crypto, ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "SOLUSDT", "LTCUSDT"]),
     (lambda s: s.endswith(("=F", "=X")), ["GC=F", "SI=F", "PL=F", "HG=F", "ES=F", "NQ=F", "YM=F"]),
     (lambda s: True, ["AAPL", "MSFT", "NVDA", "AMZN", "TSLA", "JPM", "XOM", "JNJ", "KO", "WMT", "SPY", "QQQ"]),
@@ -33,6 +39,8 @@ INTERVAL_NAMES = {"1m": "1 minute", "5m": "5 minutes", "15m": "15 minutes", "30m
                   "1d": "1 day", "1wk": "1 week", "1mo": "1 month"}
 ACCOUNT = ("cash", "position_pct", "slippage_pct", "commission_pct", "commission_flat")
 MAX_BODY = 1_000_000
+FLOW_COINS = [*data.COINS, *data.FLOW_MARKET]
+MAX_TRADES = 1000       # listed and marked on the page per strategy
 
 
 def example_use(name, fn):
@@ -71,16 +79,18 @@ class Backend:
             st.setdefault("style", "From config.toml")
             self.strategies[st["name"]] = st
         self.latest, self.lock = None, threading.Lock()
+        self.papers = paper.Paper(sources=self.sources)
 
     def info(self):
         defaults = {k: getattr(self.base, k) for k in ACCOUNT}
         defaults |= {k: self.general[k] for k in ("start", "end", "interval")}
         defaults["tickers"] = " ".join(self.general["tickers"])
         order = {"From config.toml": 0}
-        return {"defaults": defaults, "intervals": list(INTERVAL_NAMES.items()), "indicators": indicator_list(), "coins": data.COINS,
+        return {"defaults": defaults, "intervals": list(INTERVAL_NAMES.items()), "indicators": indicator_list(), "coins": FLOW_COINS,
                 "strategies": sorted(self.strategies.values(), key=lambda s: order.get(s["style"], 1))}
 
-    def run(self, req):
+    def _setup(self, req, tickers, **general):
+        """Checked settings and strategies from the page's form."""
         numbers = {}
         for k in ACCOUNT:
             try:
@@ -89,15 +99,49 @@ class Backend:
                 raise backtest.ConfigError(f"{k.replace('_', ' ')} needs a number")
         base = backtest.make_settings({**dataclasses.asdict(self.base), **numbers}, "Account and costs")
         chosen = [self.strategies[s] if isinstance(s, str) else s for s in req["strategies"]]
-        general = {**self.general, "start": req["start"], "end": req["end"], "interval": req["interval"],
-                   "tickers": list(dict.fromkeys(str(req["tickers"]).replace(",", " ").split()))}
         # Account-level values from the page apply unless a strategy sets its own.
-        general, strategies = backtest.check(general, dataclasses.asdict(base), chosen)
+        general, strategies = backtest.check({**self.general, **general, "interval": req["interval"], "tickers": tickers},
+                                             dataclasses.asdict(base), chosen)
+        return base, general, strategies
+
+    def run(self, req):
+        base, general, strategies = self._setup(req, list(dict.fromkeys(str(req["tickers"]).replace(",", " ").split())),
+                                                start=req["start"], end=req["end"])
         with self.lock:
             results, errors, notes = backtest.run_all(general, base, strategies, self.sources)
             if results:
                 self.latest = (results, backtest.describe(general, base))
-            return {"data": report.payload(*self.latest) if results else None, "errors": errors, "notes": notes}
+            return {"data": report.payload(*self.latest, latest=MAX_TRADES) if results else None, "errors": errors, "notes": notes}
+
+    def paper_start(self, req):
+        names = str(req["symbol"]).split()
+        if len(names) != 1:
+            raise backtest.ConfigError("Enter one symbol, for example BTCUSD")
+        if req["interval"] not in paper.INTERVALS:
+            raise backtest.ConfigError("Unknown bar size")
+        base, _, strategies = self._setup(req, names)
+        other = [st["name"] for st in strategies if backtest._uses_symbol(st)]
+        if other:
+            raise backtest.ConfigError(f"{', '.join(other)}: rules that read another symbol don't work in paper trading yet.")
+        has_flow = paper.find_market(names[0], req["interval"])["source"] == "binance"
+        skipped = [st["name"] for st in strategies if not has_flow and backtest.uses_flow(st)]
+        usable = [{k: v for k, v in st.items() if k != "settings"} for st in strategies if st["name"] not in skipped]
+        for st in usable:
+            st["parts"] = [{k: v for k, v in p.items() if k != "settings"} for p in st.get("parts") or []]
+        if not usable:
+            raise backtest.ConfigError("These strategies need order flow, which stocks and currencies don't have here. Try BTCUSD or XAUUSD.")
+        return {"id": self.papers.start(names[0], req["interval"], base, usable, skipped)}
+
+    def paper_stop(self, req):
+        self.papers.stop(req["id"])
+        return {"ok": True}
+
+    def paper_delete(self, req):
+        self.papers.delete(req["id"])
+        return {"ok": True}
+
+    def paper_view(self, req):
+        return report._clean(self.papers.view(str(req.get("id") or ""), str(req.get("pick") or "")), digits=8)
 
     def check_strategy(self, req):
         """Catch typos in a new strategy straight away, using made-up prices."""
@@ -112,17 +156,21 @@ class Backend:
         for rule in engine.RULES:
             evaluate(st.get(rule), d, st.get("params"), other)
         for rule in engine.LEVELS:
-            level(st.get(rule), d, st.get("params"), other)
+            level(st.get(rule), d, st.get("params"), other, rule == "stop_at")
         return {"ok": True}
 
-    def _crypto(self, req, strategies=99):
-        symbol, interval = f"{req['coin']}USDT", req["interval"]
+    def _crypto(self, req, recent=True):
+        coin, interval = req["coin"], req["interval"]
+        symbol = coin if coin in data.FLOW_MARKET else f"{coin}USDT"
         percent, cost = float(req["percent"]), float(req["cost"])
-        if req["coin"] not in data.COINS or interval not in ("1m", "5m", "15m", "1h"):
-            raise backtest.ConfigError("Unknown coin or bar size")
+        if coin not in FLOW_COINS or interval not in ("1m", "5m", "15m", "1h"):
+            raise backtest.ConfigError("Unknown market or bar size")
         if not 90 <= percent < 100 or not 0 <= cost <= 2:
             raise backtest.ConfigError("Cost per side must be between 0 and 2 percent")
-        start, _ = data.limit_start("2017-01-01", interval, symbol, strategies)
+        begin = data.days_ago(RECENT[interval]) if recent else "2017-01-01"
+        if coin in data.FLOW_MARKET:
+            begin = max(begin, data.FLOW_FROM)
+        start, _ = data.limit_start(begin, interval, symbol)
         with self.lock:
             d = data.load_prices(symbol, start, "", interval)
         return symbol, d, int(d.index.searchsorted(pd.Timestamp(start))), percent, cost
@@ -134,23 +182,24 @@ class Backend:
         out = flow.view(d, percent, start, show)
         first = len(d) - len(out["close"])
         vwap = scalp.session_vwap(d).iloc[first:]
-        return report._clean({**out, "vwap": vwap.tolist(), "now": scalp.now(d, cost), "book": scalp.order_book(symbol)})
+        return report._clean({**out, "vwap": vwap.tolist(), "now": scalp.now(d, cost), "book": scalp.order_book(data.FLOW_MARKET.get(symbol, symbol))})
 
     def scalp(self, req):
-        _, d, start, _, cost = self._crypto(req, 1)        # one longer test, not repeated on refresh
+        _, d, start, _, cost = self._crypto(req, recent=False)        # one longer test, not repeated on refresh
         return report._clean(scalp.test(d, start, cost))
 
     def seconds(self, req):
         """The last 15 minutes, second by second, to start the live panel with."""
-        if req["coin"] not in data.COINS:
+        if req["coin"] not in FLOW_COINS:
             raise backtest.ConfigError("Unknown coin")
         try:
-            return {"rows": binance.last_seconds(f"{req['coin']}USDT")}
+            return {"rows": binance.last_seconds(data.FLOW_MARKET.get(req["coin"], f"{req['coin']}USDT"))}
         except binance.BinanceError as e:
             raise data.DataError(str(e)) from e
 
-    def _prices(self, symbol, interval, strategies=99):
-        start, note = data.limit_start(PATTERNS_FROM, interval, symbol, strategies)
+    def _prices(self, symbol, interval, recent=False):
+        begin = data.days_ago(RECENT[interval]) if recent and data.is_crypto(symbol) and interval in RECENT else PATTERNS_FROM
+        start, note = data.limit_start(begin, interval, symbol)
         with self.lock:
             d = data.load_prices(symbol, start, "", interval)
         return d, int(d.index.searchsorted(pd.Timestamp(start))), note
@@ -166,7 +215,7 @@ class Backend:
     def patterns(self, req):
         """The patterns page: what is on the chart now, and the range ahead."""
         symbol, note = self._pattern_symbol(req)
-        d, start, _ = self._prices(symbol, req["interval"], 1)
+        d, start, _ = self._prices(symbol, req["interval"])
         out = patterns.view(d, start, min(max(int(req["show"]), 100), 1000))
         return report._clean({**out, "symbol": symbol, "interval": req["interval"], "note": " ".join(x for x in (note, data.price_warning(symbol, req["interval"])) if x),
                               "crypto": data.is_crypto(symbol)})
@@ -180,7 +229,7 @@ class Backend:
             tables = {}
             for k in names:
                 try:
-                    tables[k] = self._prices(k, req["interval"], 1 if k == symbol else 99)[:2]
+                    tables[k] = self._prices(k, req["interval"], recent=k != symbol)[:2]
                 except data.DataError:
                     if k == symbol:
                         raise           # the others only add evidence, so one missing is fine
@@ -196,7 +245,9 @@ class Backend:
 def make_handler(backend, hosts):
     routes = {"/run": backend.run, "/check": backend.check_strategy, "/save": backend.save,
               "/flow": backend.flow, "/scalp": backend.scalp, "/seconds": backend.seconds,
-              "/patterns": backend.patterns, "/pattern_study": backend.pattern_study}
+              "/patterns": backend.patterns, "/pattern_study": backend.pattern_study,
+              "/paper": backend.paper_view, "/paper_start": backend.paper_start, "/paper_stop": backend.paper_stop,
+              "/paper_delete": backend.paper_delete}
 
     class Handler(BaseHTTPRequestHandler):
         def reply(self, status, body, kind):

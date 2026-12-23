@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import alpaca, binance
+from . import alpaca, binance, histdata
 
 PRICES = ["open", "high", "low", "close", "volume"]
 # History fetched before the start date, so long indicators are ready on day one.
@@ -17,13 +17,13 @@ CACHE_SECONDS = 3600
 
 # How far back Yahoo keeps short bars.
 MAX_DAYS = {"1m": 6, "5m": 59, "15m": 59, "30m": 59, "1h": 729}
-# Binance keeps everything; this keeps a run of all strategies to about a minute.
-MAX_CRYPTO_DAYS = {"1m": 20, "5m": 90, "15m": 270, "30m": 540, "1h": 1080}
-# Alpaca has US stocks since 2016. Stocks trade fewer hours a day, so the same run covers more days.
-MAX_ALPACA_DAYS = {"1m": 100, "5m": 500, "15m": 1500, "30m": 3000, "1h": 4000}
+# Binance keeps everything and Alpaca has US stocks since 2016. These limits keep a run to a
+# minute or two: (days with many strategies, days with FEW_STRATEGIES or fewer).
+MAX_CRYPTO_DAYS = {"1m": (730, 730), "5m": (730, 1460), "15m": (1095, 2920), "30m": (1460, 3650), "1h": (2190, 3650)}
+MAX_ALPACA_DAYS = {"1m": (730, 1460), "5m": (1095, 4000), "15m": (2190, 4000), "30m": (4000, 4000), "1h": (4000, 4000)}
 CRYPTO_WARMUP_BARS = 1100
 CRYPTO_WARMUP_DAYS = 31      # for rules that look back several weeks (not on 1 minute bars)
-FEW_STRATEGIES = 5           # with this few, crypto runs can go back four times as far
+FEW_STRATEGIES = 5
 
 # Names used on TradingView and trading platforms -> Yahoo's symbol.
 ALIASES = {
@@ -35,6 +35,16 @@ ALIASES = {
     "DXY": ("DX-Y.NYB", "US dollar index"),
 }
 CURRENCIES = "USD EUR GBP JPY CHF AUD NZD CAD CNY HKD SGD SEK NOK DKK ZAR TRY MXN INR PLN AED".split()
+# Symbols with years of bars under 1 hour: name -> (HistData's code, Yahoo's nearest match for the latest weeks)
+SPOT = {"XAUUSD": ("XAUUSD", "GC=F"), "XAGUSD": ("XAGUSD", "SI=F"), "USOIL": ("WTIUSD", ""), "UKOIL": ("BCOUSD", ""),
+        "US500": ("SPXUSD", "ES=F"), "US100": ("NSXUSD", "NQ=F"), **{k: (k, f"{k}=X") for k in sorted(histdata.PAIRS)}}
+# Gold and silver order flow: Binance's futures, which trade about a billion dollars a day and follow
+# spot closely (0.99). Their first weeks were thin, so they are used from FLOW_FROM.
+FLOW_MARKET = {"XAUUSD": "XAUUSDT", "XAGUSD": "XAGUSDT"}
+FLOW_FROM = "2026-01-12"
+# Oil has no Yahoo match: its short bars flip between contracts, with false jumps of over 10%.
+SPOT_NAMES = {"SPX": "US500", "NDX": "US100", "NAS100": "US100"}
+SPOT_FROM = "2024-02-15"     # the first weeks of 2024 are warm-up for long indicators
 COINS = "BTC ETH SOL XRP DOGE ADA BNB LTC DOT AVAX LINK".split()
 GOLD = "PAXGUSDT"            # a token worth one ounce of gold, traded on Binance
 # Before this it traded so little that its price bounced around artificially, which
@@ -58,9 +68,17 @@ def resolve(ticker, interval="1d"):
     bare = name.replace("/", "")
     if bare in ("PAXGUSD", "PAXGUSDT"):
         return GOLD, None
-    if bare == "XAUUSD" and interval in ("1m", "5m", "15m", "30m"):
-        return GOLD, (f"{ticker.upper()}: using {GOLD}, a token worth one ounce of gold, because Yahoo has only 60 days "
-                      "of short bars for gold. Hours when the gold market is closed are left out. Type GC=F for gold futures.")
+    spot = SPOT_NAMES.get(bare, bare)
+    if spot in FLOW_MARKET and interval[-1] in "mh":
+        return spot, (f"{ticker.upper()}: prices from HistData.com, then Binance's {FLOW_MARKET[spot]} futures from {FLOW_FROM}. "
+                      "Only the futures have volume and order flow, so strategies that need them can't trade earlier. "
+                      f"To compare all strategies fairly, set From to {FLOW_FROM}.")
+    if spot in SPOT and interval in ("1m", "5m", "15m", "30m"):
+        yahoo = SPOT[spot][1]
+        latest = ", up to its last monthly file" if interval == "1m" or not yahoo else f", and the latest weeks from Yahoo's {yahoo}"\
+            + ("" if yahoo.endswith("=X") else " moved to the same level")
+        return spot, (f"{ticker.upper()}: prices from HistData.com{latest}. There is no volume."
+                      + (" US oil has gaps in its history. UKOIL (Brent) goes back to 2024." if spot == "USOIL" else ""))
     if bare in ALIASES:
         symbol, what = ALIASES[bare]
         return symbol, f"{ticker.upper()}: using Yahoo's {symbol} ({what})."
@@ -79,21 +97,69 @@ def is_crypto(symbol):
 def limit_start(start, interval, symbol="", strategies=99):
     """Move the start if the source doesn't go back that far, or if the run would be very slow."""
     stock = _use_alpaca(symbol, interval)
-    limits = MAX_CRYPTO_DAYS if is_crypto(symbol) else MAX_ALPACA_DAYS if stock else MAX_DAYS
-    if interval not in limits or symbol.lower().endswith(".csv"):
+    if interval not in MAX_DAYS or symbol.lower().endswith(".csv"):
         return start, None
-    days = limits[interval] * (4 if (is_crypto(symbol) or stock) and strategies <= FEW_STRATEGIES else 1)
-    earliest = (pd.Timestamp.now() - pd.Timedelta(days=days)).strftime("%Y-%m-%d")
+    if symbol in SPOT:
+        return (start, None) if start >= SPOT_FROM else (
+            SPOT_FROM, f"{symbol}: short bars go back to {SPOT_FROM} at most, where the reliable history begins.")
+    if not (is_crypto(symbol) or stock):
+        earliest = days_ago(MAX_DAYS[interval])
+        if start >= earliest:
+            return start, None
+        longer = next((k for k, (_, yahoo) in SPOT.items() if symbol == yahoo), "") if interval != "1h" else ""
+        return earliest, f"Yahoo only keeps {MAX_DAYS[interval] + 1} days of {interval} bars, so this run starts on {earliest}."\
+            + (f" Type {longer} to go back to {SPOT_FROM}." if longer else "")\
+            + (f" To go back years, add free Alpaca keys to {alpaca.KEYS} (see README)." if alpaca.covers(symbol, interval) else "")
+    many, few = (MAX_CRYPTO_DAYS if is_crypto(symbol) else MAX_ALPACA_DAYS)[interval]
+    days = few if strategies <= FEW_STRATEGIES else many
+    earliest = days_ago(days)
     if symbol == GOLD and earliest <= GOLD_FROM:
         return (start, None) if start >= GOLD_FROM else (
             GOLD_FROM, f"{symbol}: starts on {GOLD_FROM}, because it traded too little before then to be reliable.")
     if start >= earliest:
         return start, None
-    if is_crypto(symbol) or stock:
-        return earliest, f"{symbol}: {interval} bars are limited to {days} days to keep runs quick, so it starts on {earliest}."\
-            + ("" if strategies <= FEW_STRATEGIES else f" Pick {FEW_STRATEGIES} strategies or fewer to go back {4 * days} days.")
-    return earliest, f"Yahoo only keeps {limits[interval] + 1} days of {interval} bars, so this run starts on {earliest}."\
-        + (f" To go back years, add free Alpaca keys to {alpaca.KEYS} (see README)." if alpaca.covers(symbol, interval) else "")
+    return earliest, f"{symbol}: {interval} bars are limited to {days / 365:.3g} years to keep runs quick, so it starts on {earliest}."\
+        + (f" Pick {FEW_STRATEGIES} strategies or fewer to go back {few / 365:.3g} years." if days < few else "")
+
+
+def days_ago(days):
+    return (pd.Timestamp.now() - pd.Timedelta(days=days)).strftime("%Y-%m-%d")
+
+
+def _load_spot(symbol, interval):
+    """HistData up to its last file, then Yahoo's closest match for the weeks since."""
+    code, yahoo = SPOT[symbol]
+    try:
+        d = histdata.bars(histdata.minutes(code, CACHE), interval)
+    except histdata.HistDataError as e:
+        raise DataError(str(e)) from e
+    if symbol in FLOW_MARKET:
+        try:
+            f = binance.load(FLOW_MARKET[symbol], interval, FLOW_FROM, CACHE)
+        except binance.BinanceError as e:
+            print(f"  ! {e} {symbol} has no order flow this time.")
+        else:
+            f = f[_gold_open(f.index)]
+            d = pd.concat([d[d.index < f.index[0]].assign(volume=0.0, buy_volume=float("nan")), f])
+            d.index.name = "date UTC"
+            return d
+    if yahoo and interval != "1m":  # Yahoo keeps only a week of those
+        try:
+            y = _download(yahoo, days_ago(MAX_DAYS[interval]), "", interval)
+        except DataError:
+            y = None
+        if y is not None:
+            y = _same_clock(y, pd.DatetimeIndex([], name="date UTC"))
+            both = d.index[-3000:].intersection(y.index)
+            a, b = d.close.reindex(both), y.close.reindex(both)
+            # Futures sit slightly above or below spot, so move them to the same level.
+            # If the two don't move together, don't join them.
+            if len(both) > 100 and a.pct_change().corr(b.pct_change()) > 0.8:
+                new = y.loc[y.index > d.index[-1], PRICES[:4]] * (a / b).iloc[-300:].median()
+                d = pd.concat([d, new.set_axis(new.index.astype(d.index.dtype))])
+    d["volume"] = 0.0
+    d.index.name = "date UTC"
+    return d
 
 
 def _gold_open(index):
@@ -244,6 +310,11 @@ def load_prices(ticker, start, end="", interval="1d"):
         d.index.name = "date UTC"
         if ticker == GOLD and interval[-1] in "mh":
             d = d[(d.index >= GOLD_FROM) & _gold_open(d.index)]
+        if end:
+            d = d[d.index < pd.Timestamp(end)]
+    elif ticker in SPOT and interval[-1] in "mh":
+        d = _load_spot(ticker, interval)
+        d = d[d.index >= pd.Timestamp(start) - pd.Timedelta(days=60)]
         if end:
             d = d[d.index < pd.Timestamp(end)]
     elif _use_alpaca(ticker, interval):

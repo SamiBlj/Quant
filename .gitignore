@@ -4,3 +4,4 @@ __pycache__/
 reports/
 .pytest_cache/
 alpaca_keys.toml
+paper_trading/

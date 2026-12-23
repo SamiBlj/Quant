@@ -8,6 +8,10 @@ target are both touched in the same bar, the stop is assumed to come first.
 buy_at and sell_at are orders waiting at a price: they fill at that price when it is
 touched, or at the open if the bar opens past it. If one bar touches both, the
 strategy is assumed to buy first and then sell, which is the worse outcome.
+
+stop_at is a stop price read at the close that gives the signal and then kept for the whole
+trade, long or short. If the trade would open beyond it, there is no trade. target_r takes
+profit at that many times the distance from entry to stop_at.
 """
 import itertools
 import math
@@ -19,8 +23,8 @@ import pandas as pd
 from .rules import RuleError, evaluate, level, peeks_ahead
 
 RULES = ("buy", "sell", "short", "cover")
-LEVELS = ("buy_at", "sell_at")
-RISK = ("position_pct", "stop_loss_pct", "take_profit_pct", "trailing_stop_pct", "max_hold_bars")
+LEVELS = ("buy_at", "sell_at", "stop_at")
+RISK = ("position_pct", "stop_loss_pct", "take_profit_pct", "trailing_stop_pct", "max_hold_bars", "target_r")
 MAX_COMBOS = 500
 FEW = "Only {} completed trades. Under about 30, luck can easily explain the result."
 
@@ -36,14 +40,19 @@ class Settings:
     take_profit_pct: float = 0
     trailing_stop_pct: float = 0
     max_hold_bars: int = 0
+    target_r: float = 0            # needs stop_at: 2 means a target twice as far as the stop
 
 
 def simulate(d, signals, s, start=0, end=None):
     """Trade d[start:end]. Returns (equity series, list of trades)."""
-    o, h, l, c = (d[k].to_numpy(float) for k in ("open", "high", "low", "close"))
-    buy, sell, short, cover = (np.asarray(signals[k], bool) for k in RULES)
-    buy_at, sell_at = (None if signals.get(k) is None else np.asarray(signals[k], float) for k in LEVELS)
     end = len(d) if end is None else end
+    # Plain lists are much quicker than arrays to read one value at a time.
+    o, h, l, c = (d[k].to_numpy(float)[:end].tolist() for k in ("open", "high", "low", "close"))
+    flags = [np.asarray(signals[k], bool)[:end] for k in RULES]
+    buy_at, sell_at, stop_at = (None if signals.get(k) is None else np.asarray(signals[k], float)[:end].tolist() for k in LEVELS)
+    b_, s_, sh_, c_ = flags
+    entries = np.flatnonzero((b_ & ~s_ & ~sh_) | (sh_ & ~c_ & ~b_)) + 1     # bars whose open may start a trade
+    buy, sell, short, cover = (f.tolist() for f in flags)
     slip, comm = s.slippage_pct / 100, s.commission_pct / 100
     cash, pos = float(s.cash), 0.0
     equity, trades, t = np.empty(end - start), [], None
@@ -58,16 +67,32 @@ def simulate(d, signals, s, start=0, end=None):
 
     def open_trade(i, side, price):
         nonlocal cash, pos, t
+        limit = stop_at[i - 1] if stop_at is not None else None
+        if limit is not None and not side * (price - limit) > 0:       # also when there is no stop price yet
+            return
         budget = cash * s.position_pct / 100 - s.commission_flat
         if budget <= 0:
             return
         fill = price * (1 + side * slip)
         shares = budget / (fill * (1 + comm))
         t = dict(side=side, entry_i=i, entry=fill, shares=shares, cash_before=cash, best=fill)
+        if limit is not None:
+            t["stop_price"] = limit
+            if s.target_r:
+                t["target_price"] = fill + s.target_r * (fill - limit)
         pos = side * shares
         cash -= pos * fill + shares * fill * comm + s.commission_flat
 
-    for i in range(start, end):
+    i = start - 1
+    while (i := i + 1) < end:
+        if not pos and buy_at is None:          # nothing can happen before the next entry signal
+            k = np.searchsorted(entries, i)
+            j = min(int(entries[k]), end) if k < len(entries) else end
+            if j > i:
+                equity[i - start:j - start] = cash
+                i = j
+                if i == end:
+                    break
         during = None       # price of an entry made during this bar rather than at its open
         # 1. At the open: act on the previous bar's signals.
         if i > 0:
@@ -93,12 +118,16 @@ def simulate(d, signals, s, start=0, end=None):
             stops = []
             if s.stop_loss_pct:
                 stops.append((e * (1 - side * s.stop_loss_pct / 100), "stop loss"))
+            if "stop_price" in t:
+                stops.append((t["stop_price"], "stop loss"))
             if s.trailing_stop_pct:
                 stops.append((t["best"] * (1 - side * s.trailing_stop_pct / 100), "trailing stop"))
-            if side > 0 and sell_at is not None and not np.isnan(sell_at[i]):
+            if side > 0 and sell_at is not None and not math.isnan(sell_at[i]):
                 stops.append((sell_at[i], "sell price"))
             stop, why = max(stops, key=lambda v: side * v[0]) if stops else (None, "")
             target = e * (1 + side * s.take_profit_pct / 100) if s.take_profit_pct else None
+            if "target_price" in t:
+                target = t["target_price"] if target is None else side * min(side * target, side * t["target_price"])
             worst, best = (l[i], h[i]) if side > 0 else (h[i], l[i])
             if during is None and stop is not None and side * o[i] <= side * stop:
                 close_trade(i, o[i], why)
@@ -172,7 +201,7 @@ def run_strategy(d, strat, s, start, symbol, train_pct=70):
 
     def signals(params):
         return {**{k: evaluate(strat.get(k), d, params, symbol) for k in RULES},
-                **{k: level(strat.get(k), d, params, symbol) for k in LEVELS}}
+                **{k: level(strat.get(k), d, params, symbol, k == "stop_at") for k in LEVELS}}
 
     combos = _combos(strat.get("params", {}))
     end, tuning, params = len(d), None, combos[0]

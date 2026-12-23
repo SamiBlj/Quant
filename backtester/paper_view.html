@@ -1,0 +1,105 @@
+<div id="paperPage" hidden>
+<section class="card"><details id="t_new" open><summary>Start a new paper test</summary><div><form id="tf">
+<p class="sub">Your strategies trade live prices with pretend money. Nothing is ever sent to a broker or exchange.</p>
+<div class="row"><label>Market<input id="t_symbol" required autocomplete="off" spellcheck="false" list="t_names" placeholder="e.g. BTCUSD" style="width:150px;font-weight:600;text-transform:uppercase"></label><datalist id="t_names"></datalist>
+<label>Bars<select id="t_interval"><option value="1m">1 minute</option><option value="5m">5 minutes</option><option value="15m">15 minutes</option><option value="30m">30 minutes</option><option value="1h">1 hour</option><option value="1d">1 day</option></select></label>
+<button class="go" id="t_go">Start paper trading</button></div>
+<div class="row small"><label>Starting cash $<input id="t_cash" type="number" step="any"></label><label>% of balance per trade<input id="t_position_pct" type="number" step="any"></label><label>Slippage % per side<input id="t_slippage_pct" type="number" step="any"></label><label>Commission %<input id="t_commission_pct" type="number" step="any"></label><label>Commission $<input id="t_commission_flat" type="number" step="any"></label></div>
+<p class="msg" id="t_err" role="alert" style="margin:0"></p><p class="sub" id="t_busy" role="status"></p>
+<div><b id="t_count"></b> &nbsp; <button type="button" class="link" id="t_same">Use the ones ticked on the Backtest page</button> &nbsp; <button type="button" class="link" id="t_none">Clear all</button>
+<p class="sub">Each strategy gets its own account with the full starting cash. Strategies you build on the Backtest page appear here too.</p><div id="t_strats"></div></div>
+</form></div></details></section>
+<div id="t_tabs" class="row" style="margin-top:16px;gap:8px"></div>
+<div id="t_out" hidden>
+<section class="card"><div class="l_top"><h2 id="t_title"></h2><span><button type="button" id="t_stop">Stop this test</button><button type="button" id="t_del">Delete</button></span></div>
+<p class="sub" id="t_state" role="status"></p><p class="msg" id="t_prob" role="alert"></p><dl id="t_tiles"></dl><p class="sub" id="t_set"></p></section>
+<section class="card"><div class="l_top"><h2 id="t_chT">Live chart</h2><span class="row small"><label>Show<select id="t_zoom"><option value="40">Last 40 bars</option><option value="80">Last 80 bars</option><option value="160">Last 160 bars</option><option value="240">Last 240 bars</option></select></label><label id="t_whoL">Trades from<select id="t_who"></select></label></span></div>
+<p class="sub" id="t_chP"></p><div class="legend" id="t_lg0"></div><div class="plot" id="t_c0"></div>
+<div id="t_flow"><h3 class="l_h">Order flow: net buying and selling, each bar</h3><div class="legend" id="t_lg3"></div><div class="plot" id="t_c3"></div>
+<h3 class="l_h">Running total (CVD)</h3><p class="sub">If price rises while this falls, buyers aren't behind the move.</p><div class="plot" id="t_c4"></div></div>
+<p class="sub" id="t_noflow">Order flow isn't shown for this market: Yahoo's free prices don't say who was buying and who was selling.</p></section>
+<div id="t_livebox"></div>
+<div id="t_live">
+<section class="card"><h2>How each strategy is doing</h2><p class="sub">Select a strategy to see its trades below. Profit includes trades that are still open. "Trades" counts finished ones.</p><div class="scroll" style="max-height:460px;overflow:auto"><table id="t_cmp"></table></div></section>
+<section class="card"><h2 id="t_name"></h2><div id="t_rules"></div><p id="t_held"></p><p id="t_few" class="sub"></p>
+<h3 class="l_h">Account value</h3><div class="legend" id="t_lg1"></div><div class="plot" id="t_c1"></div>
+<h3 class="l_h">Price and trades</h3><div class="legend" id="t_lg2"></div><div class="plot" id="t_c2"></div>
+<h3 class="l_h">Trades</h3><div class="scroll" style="max-height:380px;overflow:auto"><table id="t_tt"></table></div><p id="t_ttN"></p></section>
+<section class="card"><h2>Latest activity, all strategies</h2><p class="sub">Buying is green and selling is red. Closing a short is a buy.</p><div class="scroll" style="max-height:380px;overflow:auto"><table id="t_ev"></table></div><p id="t_evN"></p></section>
+</div>
+<p class="sub" style="margin-top:20px">Rules are checked when a bar closes and fill at the next bar's opening price plus your slippage. Stops and targets fill when price touches them. If one bar touches both, the stop counts, so a target shown during a bar can turn into a stop before it ends. Real orders can fill worse, or not at all. Tests run while this app is running, on any page and with the browser closed. After a break the app catches up on the bars it missed, as if it had been running.</p>
+</div></div>
+<script>
+if(APP){(()=>{
+ const F=["symbol","interval","cash","position_pct","slippage_pct","commission_pct","commission_flat"],KEY="paper",w=k=>$("t_"+k),read=k=>{try{return JSON.parse(localStorage.getItem(k))||{}}catch{return{}}};
+ let D=null,ID="",PICK="",timer=0,busy=false,sure=0,again=false;const saved=read(KEY),back=read("backtester"),NAMES={"1m":"1 minute","5m":"5 minutes","15m":"15 minutes","30m":"30 minutes","1h":"1 hour","1d":"1 day"};
+ const good=(k,v)=>v!=null&&v!==""&&!(k.endsWith("_pct")&&k!=="position_pct"&&+v>10);
+ F.forEach(k=>{const v=[saved.form?.[k],k==="symbol"||k==="interval"?null:back.form?.[k],{symbol:"BTCUSD",interval:"5m"}[k],APP.defaults[k]].find(v=>good(k,v));w(k).value=v});
+ APP.coins.forEach(c=>{const o=el("option");o.value=c.startsWith("XA")?c:c+"USD";w("names").append(o)});
+ const mine=()=>(read("backtester").own||[]).map(s=>({...s,style:"Your strategies",mine:true})),every=()=>[...mine(),...APP.strategies];
+ let on=new Set(saved.on||(mine().length?mine().map(s=>s.name):["Supertrend","EMA 9/21 cross","RSI(2) dip in an uptrend"]));
+ const picked=()=>every().filter(s=>on.has(s.name)),store=()=>{try{localStorage.setItem(KEY,JSON.stringify({form:Object.fromEntries(F.map(k=>[k,w(k).value])),on:[...on],zoom:w("zoom").value}))}catch{}},count=()=>{const c=picked().length;w("count").textContent=`${c} ${c===1?"strategy":"strategies"} selected`};
+ const list=()=>{const g=new Map();every().forEach(s=>g.has(s.style)?g.get(s.style).push(s):g.set(s.style,[s]));w("strats").replaceChildren(...[...g].flatMap(([k,ss])=>{const box=el("div",null,"checks");ss.forEach(s=>{const l=el("label",null,"check"),c=el("input");c.type="checkbox";c.checked=on.has(s.name);c.onchange=()=>{c.checked?on.add(s.name):on.delete(s.name);count();store()};l.append(c,el("span",s.name));box.append(l)});return[el("p",k,"grp"),box]}));count()};
+ w("same").onclick=()=>{const off=new Set(read("backtester").off||[]);on=new Set(every().filter(s=>!off.has(s.name)).map(s=>s.name));list();store()};w("none").onclick=()=>{on=new Set();list();store()};
+ const ask=async(url,b)=>{let r;try{r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)})}catch{throw Error("The app isn't responding. Start it again from VS Code with Cmd+Shift+B.")}const j=await r.json();if(!r.ok)throw Error(j.error);return j};
+ const price=v=>v==null?"–":n(v,Math.abs(v)>=10?2:Math.abs(v)>=1?4:5),cash=v=>v==null?"–":(v<0?"-$":"$")+n(Math.abs(v),2),up=v=>v==null?"–":(v>0?"+":"")+n(v,2)+"%",gain=v=>v==null?"–":(v>0?"+":"")+cash(v);
+ const when=t=>new Date(t).toLocaleString([],D.test.interval==="1d"?{month:"short",day:"numeric",year:"numeric",timeZone:D.test.zone}:{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}),clock=t=>new Date(t).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+ const tint=(node,v)=>{node.style.color=v>0?"var(--buy)":v<0?"var(--sell)":"";return node},num=(v,f)=>tint(el("span",f(v)),v),still=id=>w(id).matches(":hover");
+ const big=v=>{const a=Math.abs(v);return(v<0?"-":"")+"$"+(a>=1e6?n(a/1e6,2)+"M":a>=1e3?n(a/1e3,a<1e4?1:0)+"K":n(a,0))};
+ const ago=ms=>{const m=Math.max(0,Math.round(ms/6e4));return m<1?"under a minute":m<60?`${m} min`:m<1440?`${Math.floor(m/60)} h ${m%60} min`:`${Math.floor(m/1440)} d ${Math.floor(m%1440/60)} h`};
+ const side=h=>`${h.part?h.part+": ":""}${h.side>0?"Long":"Short"} from ${price(h.entry)}`;
+ const STEP={"1m":60,"5m":300,"15m":900,"30m":1800,"1h":3600,"1d":86400};
+ const panel=()=>{const x=D?.test,box=w("livebox"),want=!$("paperPage").hidden&&x?.running&&x.coin;box.hidden=!want;if(want)LIVE.open(x.coin,box);else if(!$("paperPage").hidden)LIVE.close()};
+ // The chart, with the last candle moved to the newest trade. Redrawn twice a second.
+ function candles(){const x=D?.test,c=x?.chart;if(!c||$("paperPage").hidden||still("c0")||still("c3")||still("c4"))return;
+  const k={};for(const q of["times","open","high","low","close"])k[q]=c[q].slice();const net=c.net?.slice(),step=STEP[x.interval]*1000,now=x.running&&x.coin?LIVE.price(x.coin):null;
+  if(now!=null){let i=k.times.length-1;const next=k.times[i]+step,late=Date.now()-next;
+   if(late>0&&late<step&&x.interval!=="1d"){k.times.push(next);for(const q of["open","high","low","close"])k[q].push(now);net?.push(0);i++}       // a new bar has begun
+   if(late<step){k.close[i]=now;k.high[i]=Math.max(k.high[i],now);k.low[i]=Math.min(k.low[i],now);if(net&&x.interval!=="1d")net[i]=LIVE.net(x.coin,k.times[i]/1000)??net[i]}}
+  const last=k.close.at(-1),N=+w("zoom").value,from=Math.max(0,k.times.length-N);for(const q in k)k[q]=k[q].slice(from);const flow=net?.slice(from),T=k.times.map(when),p=x.pick,held=p?x.runs.find(r=>r.name===p.name)?.held||[]:[];
+  w("title").textContent=`${x.symbol}, ${NAMES[x.interval]} bars: ${price(last)}`;w("chT").textContent=x.running?"Live chart":"Chart when the test stopped";
+  w("chP").textContent=now!=null?"The last candle moves with every trade. Hover to read values, which holds the chart still.":!x.running?"":x.coin?"Connecting to live trades…":`The last candle updates about every ${x.note.startsWith("Live")?3:15} seconds. Hover to read values, which holds the chart still.`;
+  const hi=Math.max(...k.high),lo=Math.min(...k.low),near=v=>v!=null&&v<hi+(hi-lo)*.6&&v>lo-(hi-lo)*.6,lines=held.flatMap(h=>[[`${h.side>0?"Bought":"Shorted"} at ${price(h.entry)}`,h.entry],["Stop",h.stop],["Target",h.target]]).filter(l=>near(l[1]));
+  const marks=[];for(const t of p?.trades||[])for(const[at,buy,q,why]of[[t.a,t.side>0,t.entry,t.side>0?"Bought":"Shorted"],[t.b,t.side<0,t.exit,t.side>0?"Sold":"Bought back"]]){const i=at==null?-1:k.times.indexOf(at);if(i>=0)marks.push({i,v:buy?k.low[i]:k.high[i],up:buy,t:`${why} at ${price(q)}`})}
+  legend("t_lg0",[["var(--in)","Bar went up","■"],["var(--out)","Bar went down","■"],...(p?[["var(--in)",`${p.name} bought`,"▲"],["var(--out)",`${p.name} sold`,"▼"]]:[])]);
+  const began=c.began-from;chart("t_c0",T,[{n:"Price",c:"var(--ink2)",v:k.close}],price,{h:380,left:84,label:"Live price candles",even:true,candles:k,marks,levels:[[`Now ${price(last)}`,last],...lines],include:lines.map(l=>l[1]),...(began>0&&began<T.length?{ahead:began,aheadText:"test began"}:{})});
+  w("flow").hidden=!flow;w("noflow").hidden=!!flow;if(flow){let run=0;legend("t_lg3",[["var(--in)","More buying","■"],["var(--out)","More selling","■"]]);
+   chart("t_c3",T,[{n:"net",c:"var(--ink2)",v:flow}],big,{h:150,left:84,label:"Net buying each bar",even:true,bars:true});chart("t_c4",T,[{n:"running total",c:"var(--strat)",v:flow.map(v=>run+=v||0)}],big,{h:130,left:84,label:"Running total of net buying",even:true})}}
+ function show(){if(!D)return;const x=D.test;w("out").hidden=!x;candles();panel();w("tabs").replaceChildren(...(D.tests.length>1?D.tests.map(t=>{const b=el("button",`${t.symbol}, ${NAMES[t.interval]}${t.running?"":" (stopped)"}`);b.type="button";b.setAttribute("aria-pressed",t.id===x.id);b.onclick=()=>{ID=t.id;PICK="";load()};return b}):[]));
+  if(!x)return;const step=STEP[x.interval]*1000,now=Date.now(),old=x.bar&&now-x.bar>step+20*6e4;
+  if(!x.chart)w("title").textContent=`${x.symbol}, ${NAMES[x.interval]} bars`;
+  w("state").textContent=!x.running?`Stopped ${when(x.stopped)}. It ran for ${ago(x.stopped-x.started)}. Open trades are valued at the last price.`:x.price==null?"Loading prices…":`${old?`Waiting: the market looks closed, the last price is from ${when(x.bar)}`:"Running"}. Prices checked at ${clock(x.checked||now)}. Started ${when(x.started)}, ${ago(now-x.started)} ago. ${x.note}`;
+  w("prob").textContent=[x.error&&x.running?`${x.error} Trying again.`:"",x.skipped.length?`Left out because this market has no order flow here: ${x.skipped.join(", ")}.`:""].filter(Boolean).join("\n");
+  w("set").textContent=`Each account started with ${cash(x.cash)}. ${x.settings}.`;w("stop").hidden=!x.running;w("del").hidden=x.running;
+  const live=x.runs.length>0;w("live").hidden=w("whoL").hidden=!live;
+  if(!live){w("tiles").replaceChildren();if(x.running&&x.price!=null)w("set").textContent+=x.interval==="1d"?" Trading can begin with the next daily bar.":` Trading can begin with the next bar, at about ${clock(x.bar+step)}${old?" or when the market opens":""}.`;return}
+  const traded=r=>r.trades||r.held.length?1:0,runs=x.runs.slice(0,-1).sort((a,b)=>b.ret-a.ret||traded(b)-traded(a)),hold=x.runs.at(-1),best=runs.find(traded),open=runs.filter(r=>r.held.length).length,sum=runs.reduce((a,r)=>a+r.trades,0),tile=(k,v,s,c)=>{const d=el("div");d.append(el("dt",k),c==null?el("dd",v):tint(el("dd",v),c),el("dt",s));return d};
+  w("tiles").replaceChildren(best?tile("Best so far",up(best.ret),best.name,best.ret):tile("Best so far","–","nothing has traded yet"),tile("Making money",`${runs.filter(r=>r.ret>0).length} of ${runs.length}`,"strategies, open trades included"),tile("In a trade now",`${open} of ${runs.length}`,"strategies"),tile("Finished trades",n(sum,0),"all strategies together"),tile("Just holding",up(hold.ret),"bought at the first bar, for comparison",hold.ret));
+  const p=x.pick;PICK=PICK||p.name;const order=[...runs,hold],who=w("who");if(document.activeElement!==who){who.replaceChildren(...runs.map(r=>{const o=el("option",r.name);o.value=r.name;return o}));who.value=p.name}
+  if(!still("cmp"))table(w("cmp"),["Strategy","Account now","Profit","Position","Open profit","Trades","Win rate","Worst drop"],order.map(r=>{let b=r.name;if(r!==hold){b=el("button",r.name);b.setAttribute("aria-label","Show "+r.name);b.onclick=()=>{PICK=r.name;load();w("name").scrollIntoView({behavior:"smooth",block:"start"})}}
+   return[b,cash(r.value),num(r.ret,up),r.held.length?r.held.map(side).join("; "):"In cash",r.held.length?num(r.held.reduce((a,h)=>a+h.pnl,0),gain):"–",r.trades,r.win==null?"–":n(r.win,0)+"%",n(r.drop,2)+"%"]}),order.findIndex(r=>r.name===p.name));
+  const r=runs.find(q=>q.name===p.name),h=r.held;w("name").textContent=p.name;
+  w("rules").replaceChildren(...Object.entries(p.rules).map(([k,v])=>{const q=el("p");q.append(el("span",k.replaceAll("_"," ").replace(" pct"," %")+": ","sub"),el("code",v));return q}));
+  w("held").textContent=h.length?h.map(q=>`${side(q)} since ${when(q.a)}, ${gain(q.pnl)} (${up(q.pct)}) so far${q.stop?`, stop at ${price(q.stop)}`:""}${q.target?`, target ${price(q.target)}`:""}.`).join(" "):r.trades?"In cash, waiting for its next signal.":"No trades yet: its rules haven't been met since the test began.";
+  w("few").textContent=r.trades<30?`${r.trades} finished ${r.trades===1?"trade":"trades"} so far. Under about 30, luck can easily explain the result.`:"";
+  const T=p.times.map(when),enough=T.length>1;legend("t_lg1",[["var(--strat)",p.name],["var(--hold)","Just holding"]]);legend("t_lg2",[["var(--ink2)","Price"],["var(--in)","Bought","▲"],["var(--out)","Sold","▼"]]);
+  if(!enough){w("c1").replaceChildren(el("p","The chart starts after the second bar.","sub"));w("c2").replaceChildren()}
+  else{if(!still("c1"))chart("t_c1",T,[{n:"Just holding",c:"var(--hold)",v:p.hold},{n:p.name,c:"var(--strat)",v:p.equity}],cash,{h:220,left:84,label:"Account value since the test began",even:true});
+   if(!still("c2"))chart("t_c2",T,[{n:"Price",c:"var(--ink2)",v:p.close}],price,{h:260,left:84,label:"Price with paper trades",even:true,marks:p.marks.map(m=>({i:m.i,v:p.close[m.i],up:m.buy,t:`${m.buy?"Bought":"Sold"} at ${price(m.price)}`}))})}
+  w("ttN").textContent=p.trades.length?"":"Trades will appear here.";
+  if(!still("tt")){if(p.trades.length)table(w("tt"),["Side","Entered","At","Put in","Exited","At","Profit","Profit %","Why it closed"],p.trades.map(q=>[(q.side>0?"Long":"Short")+(q.part?` (${q.part})`:""),when(q.a),price(q.entry),cash(q.put),q.b?when(q.b):"Still open",price(q.exit),num(q.pnl,gain),num(q.pct,up),q.b?q.reason:"–"]));else w("tt").replaceChildren()}
+  w("evN").textContent=x.events.length?"":"Nothing has traded yet.";
+  if(!still("ev")){if(x.events.length){table(w("ev"),["Bar","Order","Strategy","What","Price","Profit"],x.events.map(e=>[when(e.t),e.buy?"▲ Buy":"▼ Sell",e.name,e.what,price(e.price),e.pnl==null?"–":gain(e.pnl)]));sides(w("ev"),x.events.map(e=>e.buy))}else w("ev").replaceChildren()}}
+ async function load(){if(busy){again=true;return}busy=true;try{D=await ask("/paper",{id:ID,pick:PICK});ID=D.test?.id||"";show();if(w("err").dataset.lost){w("err").textContent="";delete w("err").dataset.lost}}catch(e){w("err").textContent=e.message;w("err").dataset.lost=1;w("new").open=true}busy=false;if(again){again=false;load()}}
+ $("tf").onsubmit=async e=>{e.preventDefault();store();w("err").textContent="";const ss=picked();if(!ss.length){w("err").textContent="Select at least one strategy.";return}
+  w("go").disabled=true;w("busy").textContent="Loading recent prices and checking the rules. This takes a few seconds.";
+  try{const j=await ask("/paper_start",{...Object.fromEntries(F.map(k=>[k,w(k).value])),strategies:ss.map(s=>s.mine?Object.fromEntries(Object.entries(s).filter(([k])=>!["mine","style"].includes(k))):s.name)});ID=j.id;PICK="";w("new").open=false;await load();w("tabs").scrollIntoView({behavior:"smooth"})}catch(x){w("err").textContent=x.message}
+  w("go").disabled=false;w("busy").textContent=""};
+ // Stop and Delete ask once more on the button itself.
+ const twice=(k,name,act)=>w(k).onclick=async()=>{const b=w(k);if(Date.now()-sure>4000||b.dataset.id!==ID){sure=Date.now();b.dataset.id=ID;b.textContent="Click again to "+name.toLowerCase();setTimeout(()=>b.textContent=name,4000);return}sure=0;b.textContent=name;try{await act()}catch(e){w("prob").textContent=e.message}load()};
+ twice("stop","Stop this test",()=>ask("/paper_stop",{id:ID}));twice("del","Delete",async()=>{await ask("/paper_delete",{id:ID});ID="";PICK=""});
+ w("zoom").value=saved.zoom||"80";w("zoom").onchange=()=>{store();candles()};w("who").onchange=()=>{PICK=w("who").value;w("who").blur();load()};
+ let first=true,move=0;
+ PAGES.paper={box:$("paperPage"),open:async()=>{list();clearInterval(timer);clearInterval(move);move=setInterval(()=>{if(!document.hidden)candles()},500);timer=setInterval(()=>{if(!document.hidden)load()},3000);await load();if(first&&D?.tests.length)w("new").open=false;first=false},close:()=>{clearInterval(timer);clearInterval(move);LIVE.close()},draw:show};
+})()}
+</script>

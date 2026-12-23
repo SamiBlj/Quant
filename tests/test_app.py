@@ -99,6 +99,11 @@ def test_app_explains_mistakes(server):
     status, text = server("/run", {**BASE, "tickers": "nope.csv", "strategies": ["Mine"]})
     assert status == 200 and "not found" in text
     assert server("/run", {**BASE, "cash": "", "strategies": ["Mine"]})[0] == 400
+    short = {"name": "Short", "short": "close > 0", "cover": "close < 0"}       # at 100% slippage it would sell at a price of zero
+    for k, name in (("slippage_pct", "Slippage"), ("commission_pct", "Commission")):
+        status, text = server("/run", {**BASE, k: "100", "strategies": [short]})
+        assert status == 400 and f"{name} is set to 100% per side" in text
+        assert server("/run", {**BASE, k: "10", "strategies": [short]})[0] == 200
 
 
 def test_app_refuses_other_websites(server):

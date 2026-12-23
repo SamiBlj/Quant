@@ -121,12 +121,16 @@ def evaluate(rule, d, params=None, symbol=None):
         raise RuleError(f'{e}\n    in rule: "{rule}"') from e
 
 
+def _built_in(rule):
+    names = {n.func.id.lower() for n in ast.walk(ast.parse(rule.strip(), mode="eval"))
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    return all(n == "symbol" or INDICATORS[n].__module__.startswith("backtester.") for n in names)
+
+
 def peeks_ahead(rule, d, params, symbol, full):
     """Re-run the rule with later bars hidden. If earlier signals change, it used the future.
     Built-in indicators are covered by the test suite, so only your own are checked here."""
-    names = {n.func.id.lower() for n in ast.walk(ast.parse(rule.strip(), mode="eval"))
-             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-    if all(n == "symbol" or INDICATORS[n].__module__.startswith("backtester.") for n in names):
+    if _built_in(rule):
         return False
     for frac in (0.6, 0.85):
         k = int(len(d) * frac)
@@ -135,12 +139,13 @@ def peeks_ahead(rule, d, params, symbol, full):
     return False
 
 
-def level(rule, d, params=None, symbol=None):
-    """Price for a buy_at / sell_at order. It has to be known before the bar trades."""
+def level(rule, d, params=None, symbol=None, at_close=False):
+    """Price for a buy_at / sell_at order. It has to be known before the bar trades.
+    With at_close (stop_at) it is read when a bar closes, so it may use that bar but none after it."""
     if not rule:
         return None
     params = {k.lower(): v for k, v in (params or {}).items()}
-    earlier = (lambda index, ticker: symbol(index, ticker).shift()) if symbol else None
+    earlier = symbol if at_close or not symbol else lambda index, ticker: symbol(index, ticker).shift()
 
     def run(data):
         try:
@@ -154,6 +159,11 @@ def level(rule, d, params=None, symbol=None):
         return v.astype(float)
 
     out = run(d)
+    if at_close:
+        for k in () if _built_in(rule) else (int(len(d) * 0.6), int(len(d) * 0.85)):
+            if k > 2 and not np.allclose(run(d.iloc[:k]), out.iloc[:k], equal_nan=True):
+                raise RuleError(f"\"{rule}\" uses future prices, so it can't be a stop.")
+        return out
     # Give a few bars a wildly different outcome after the open. If the level moves, it relied on the bar itself.
     for k in np.unique(np.linspace(len(d) * 0.3, len(d) - 1, 6).astype(int)):
         cut = d.iloc[:k + 1].astype({c: float for c in ("high", "low", "close", "volume")})

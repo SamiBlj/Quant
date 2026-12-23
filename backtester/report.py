@@ -11,7 +11,7 @@ import pandas as pd
 from .indicators import adx, atr, rsi, sma
 
 MAX_POINTS = 4000
-VIEWS = [Path(__file__).with_name(f"{k}_view.html") for k in ("flow", "live", "patterns")]
+VIEWS = [Path(__file__).with_name(f"{k}_view.html") for k in ("flow", "live", "patterns", "paper")]
 TEMPLATE = Path(__file__).with_name("report_template.html")
 
 
@@ -49,8 +49,7 @@ def _dates(index):
     return list(index.strftime(fmt))
 
 
-def _trade_rows(d, trades, start, step):
-    names = _dates(d.index)
+def _trade_rows(names, trades, start, step):
     return [{
         "side": "Long" if t["side"] > 0 else "Short",
         "a": (t["entry_i"] - start) // step, "b": None if t["exit_i"] is None else (t["exit_i"] - start) // step,
@@ -61,33 +60,34 @@ def _trade_rows(d, trades, start, step):
     } for t in trades]
 
 
-def _clean(v):
+def _clean(v, digits=4):
     """Round numbers and turn NaN into null, all the way down."""
     if isinstance(v, dict):
-        return {k: _clean(x) for k, x in v.items()}
+        return {k: _clean(x, digits) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
-        return [_clean(x) for x in v]
+        return [_clean(x, digits) for x in v]
     if isinstance(v, (bool, str)) or v is None:
         return v
     if isinstance(v, (int, np.integer)):
         return int(v)
-    return _num(v)
+    return _num(v, digits)
 
 
-def payload(results, settings_text):
-    """Everything the page needs, as plain JSON-ready data."""
+def payload(results, settings_text, latest=0):
+    """Everything the page needs, as plain JSON-ready data. `latest` lists only that many
+    trades per strategy; the numbers always use all of them."""
     out = {"settings": settings_text, "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "tickers": []}
     for ticker, d, start, runs, hold, cases in results:
         # Long intraday runs are thinned for drawing; every number is worked out on all bars.
         step = math.ceil((len(d) - start) / MAX_POINTS)
-        view = d.iloc[start::step]
+        view, names = d.iloc[start::step], _dates(d.index)
         entry = {"ticker": ticker, "dates": _dates(view.index), "close": [_num(v) for v in view.close],
                  "snapshot": snapshot(d), "cases": _clean({**cases, "split": cases["split"] // step}), "runs": []}
         for r in [*runs, hold]:
             tuning = r["tuning"] and {**r["tuning"], "split": (r["tuning"]["split"] - start) // step}
             entry["runs"].append({
                 "name": r["name"], "style": r.get("style", ""), "params": r["params"], "metrics": _clean(r["metrics"]),
-                "equity": [_num(v, 2) for v in r["equity"].iloc[::step]], "trades": _trade_rows(d, r["trades"], start, step),
+                "equity": [_num(v, 2) for v in r["equity"].iloc[::step]], "trades": _trade_rows(names, r["trades"][-latest:], start, step),
                 "tuning": _clean(tuning), "warnings": r["warnings"], "status": r["status"], "rules": r.get("rules", {})})
         out["tickers"].append(entry)
     return out

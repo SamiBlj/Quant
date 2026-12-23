@@ -1,6 +1,7 @@
 <section class="card" id="livePanel">
 <div class="row" style="justify-content:space-between"><h2 id="l_title">Live order flow</h2><button type="button" id="l_toggle">Pause</button></div>
 <p class="sub" id="l_state" role="status">Connecting…</p>
+<h3 class="l_h">Who is winning: buyers or sellers</h3><p id="l_win" class="l_win"></p><div id="l_bal"></div>
 <dl id="l_tiles"></dl>
 <p class="msg" id="l_read"></p>
 <div class="row small" style="margin-top:12px"><label>Chart<select id="l_span"><option value="60">Last minute</option><option value="180">Last 3 minutes</option><option value="600">Last 10 minutes</option></select></label>
@@ -10,15 +11,14 @@
 <h3 class="l_h">Running total (CVD)</h3><div class="plot" id="l_cvd"></div>
 <div class="l_two"><div><h3 class="l_h">Large orders</h3><div class="scroll l_tall"><table id="l_tape"></table></div><p class="sub" id="l_tapeN"></p></div>
 <div><h3 class="l_h">Where it traded since you opened this</h3><div class="scroll l_tall"><table id="l_ladder"></table></div></div></div>
-<p class="sub">Trades on Binance's spot market only. "Buying" means the buyer accepted the asking price; "selling" means the seller accepted the bid. This shows what is happening, not what will happen next.</p>
+<p class="sub">Trades on Binance only: its spot market for coins, its futures for gold and silver. "Buying" means the buyer accepted the asking price; "selling" means the seller accepted the bid. This shows what is happening, not what will happen next.</p>
 </section>
 <script>
 if(APP){(()=>{
- const w=k=>$("l_"+k),KEY="live",HOST="wss://data-stream.binance.vision/stream?streams=",KEEP=1200;
- $("livebox").append($("livePanel"));
+ const w=k=>$("l_"+k),KEY="live",HOST="wss://data-stream.binance.vision/stream?streams=",FUT="wss://fstream.binance.com/",KEEP=1200,metal=c=>c.startsWith("XA");
  let saved={};try{saved=JSON.parse(localStorage.getItem(KEY))||{}}catch{}
  w("span").value=saved.span||"180";w("min").value=saved.min||"50000";
- let S=null,ws=null,on=false,paused=false,wait=1000,retry=0,timer=0;
+ let COIN="",S=null,ws=null,bk=null,on=false,paused=false,wait=1000,retry=0,timer=0;
  const fresh=coin=>({coin,secs:new Map(),first:null,clock:-Infinity,price:null,book:null,tape:[],ladder:new Map(),last:null,heard:0,note:"",gen:0});
  const money=v=>{const a=Math.abs(v);return(v<0?"-":"")+"$"+(a>=1e6?n(a/1e6,2)+"M":a>=1e3?n(a/1e3,0)+"K":n(a,0))},signed=v=>(v>0?"+":"")+money(v),dp=v=>v>=1000?2:v>=10?3:5,price=v=>v==null?"–":n(v,dp(v));
  const clockTime=ms=>new Date(ms).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"});
@@ -31,16 +31,18 @@ if(APP){(()=>{
   const o=s.last;if(o&&o.T===t.T&&o.buy===buy){o.v+=v;o.q+=q;o.p=p}else{flush(s);s.last={T:t.T,buy,v,q,p}}}
  function flush(s){const o=s.last;if(o&&o.v>=10000){s.tape.unshift(o);if(s.tape.length>400)s.tape.length=400}s.last=null}
  async function history(s){const gen=s.gen,first=s.first;try{const r=await fetch("/seconds",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({coin:s.coin})}),j=await r.json();if(!r.ok)throw Error(j.error);
-   if(s!==S||gen!==s.gen)return;for(const[t,close,buy,sell,count]of j.rows)if(first<0?s.secs.get(t)?.gen!==gen:t<=first)s.secs.set(t,{buy,sell,close,n:count,past:true});if(s.price==null&&j.rows.length)s.price=j.rows.at(-1)[1];s.note=""}catch(e){if(s===S)s.note="The last 15 minutes couldn't be loaded, so the panel starts from now."}}
- function connect(){clearTimeout(retry);if(!on||paused)return;const coin=$("w_coin").value;if(!S||S.coin!==coin)S=fresh(coin);const s=S;s.first=null;s.last=null;s.gen++;s.heard=Date.now();
-  const c=coin.toLowerCase()+"usdt",sock=ws=new WebSocket(`${HOST}${c}@aggTrade/${c}@depth20@100ms`);let asked=false;
+   if(s!==S||gen!==s.gen)return;for(const[t,close,buy,sell,count]of j.rows)if(first<0?s.secs.get(t)?.gen!==gen:t<=first)s.secs.set(t,{buy,sell,close,n:count,past:true});if(s.price==null&&j.rows.length)s.price=j.rows.at(-1)[1];s.note=""}catch(e){if(s===S)s.note="Earlier trades couldn't be loaded, so the panel starts from now."}}
+ function connect(){clearTimeout(retry);if(!on||paused)return;const coin=COIN;if(!S||S.coin!==coin)S=fresh(coin);const s=S;s.first=null;s.last=null;s.gen++;s.heard=Date.now();
+  const c=metal(coin)?coin.toLowerCase()+"t":coin.toLowerCase()+"usdt",sock=ws=new WebSocket(metal(coin)?`${FUT}market/stream?streams=${c}@aggTrade`:`${HOST}${c}@aggTrade/${c}@depth20@100ms`);let asked=false;
+  // Futures send the order book on a separate connection.
+  if(bk){const x=bk;bk=null;x.close()}if(metal(coin)){const b=bk=new WebSocket(`${FUT}public/stream?streams=${c}@depth20@100ms`);b.onmessage=e=>{if(b!==bk)return;const d=JSON.parse(e.data).data;if(d.b?.length&&d.a?.length)s.book={bids:d.b,asks:d.a}}}
   // On a quiet coin, don't wait for a trade. Nothing has been missed since connecting, so every live second counts (first = -1).
   sock.onopen=()=>setTimeout(()=>{if(sock===ws&&!asked){asked=true;s.first=-1;history(s)}},2500);
   sock.onmessage=e=>{if(sock!==ws)return;const m=JSON.parse(e.data),d=m.data;s.heard=Date.now();wait=1000;
    if(m.stream.endsWith("aggTrade")){s.clock=Math.max(s.clock,d.E-Date.now());trade(s,d);if(!asked){asked=true;setTimeout(()=>{if(sock===ws)history(s)},2500)}}
    else s.book=d};
   sock.onclose=()=>{if(sock!==ws)return;ws=null;if(on&&!paused){retry=setTimeout(connect,wait);wait=Math.min(wait*2,30000)}}}
- function stop(){clearTimeout(retry);const x=ws;ws=null;if(x)x.close();if(S){flush(S)}}
+ function stop(){clearTimeout(retry);const x=ws,y=bk;ws=bk=null;if(x)x.close();if(y)y.close();if(S){flush(S)}}
  const nowSec=s=>Math.floor((Date.now()+(s.clock>-Infinity?s.clock:0))/1000);
  // Totals over the last k finished seconds.
  function sum(s,end,k){let buy=0,sell=0,count=0;for(let t=end-k;t<end;t++){const r=s.secs.get(t);if(r){buy+=r.buy;sell+=r.sell;count+=r.n}}return{buy,sell,net:buy-sell,all:buy+sell,n:count,share:buy+sell?100*buy/(buy+sell):null}}
@@ -53,6 +55,17 @@ if(APP){(()=>{
   if(!side)return speed+"Buyers and sellers are fairly even over the last 30 seconds.";
   const up=side==="Buyers",agree=up?move>.005:move<-.005,moved=Math.abs(move)<.0005?"price hasn't moved":`price is ${move>0?"up":"down"} ${n(Math.abs(move),3)}%`;
   return`${speed}${n(up?a.share:100-a.share,0)}% of trading in the last 30 seconds was ${up?"buying":"selling"}, and ${moved}.${!agree&&pace>=1.5?` Heavy ${up?"buying":"selling"} without much movement can mean it is being absorbed.`:""}`}
+ // Money that bought at the asking price against money that sold at the bid, for each period.
+ function balance(s,end){const long=held(s,end),open={buy:0,sell:0};for(const r of s.ladder.values()){open.buy+=r.buy;open.sell+=r.sell}
+  const rows=[["Last minute",60],["Last 5 minutes",300],["Last 15 minutes",900]].map(([k,t])=>[k,sum(s,end,t),long<t-10?`only ${n(Math.max(long,0)/60,0)} min so far`:""]);rows.push(["Since you opened this",open,""]);
+  w("bal").replaceChildren(...rows.map(([k,x,note])=>{const all=x.buy+x.sell,share=all?100*x.buy/all:50,net=x.buy-x.sell,row=el("div");row.className="l_row";
+   const top=el("div");top.className="l_top";top.append(el("span",k+(note?` (${note})`:"")),el("b",!all?"No trades":Math.abs(share-50)<2?"Even":`${net>0?"Buyers":"Sellers"} ahead by ${money(Math.abs(net))}`));
+   const bar=el("div");bar.className="l_bar";bar.setAttribute("role","img");bar.setAttribute("aria-label",`${k}: ${money(x.buy)} bought, ${money(x.sell)} sold`);if(all){const a=el("i"),b=el("i");a.style.cssText=`width:${share}%;background:var(--in)`;b.style.cssText="flex:1;background:var(--out)";bar.append(a,b)}
+   const low=el("div");low.className="l_top small";low.append(el("span",`▲ ${money(x.buy)} bought (${all?n(share,0):0}%)`),el("span",`▼ ${money(x.sell)} sold (${all?n(100-share,0):0}%)`));row.append(top,bar,low);return row}));
+  const x=rows[1][1],net=x.buy-x.sell,was=near(s,end-Math.min(300,long)),is=near(s,end-1),move=was&&is?100*(is/was-1):0;
+  if(!x.all){w("win").textContent="No trades in the last 5 minutes.";return}
+  const lead=Math.abs(x.share-50)<2?"":net>0?"Buyers":"Sellers",moved=Math.abs(move)<.0005?"hasn't moved":`is ${move>0?"up":"down"} ${n(Math.abs(move),3)}%`;
+  w("win").textContent=lead?`${lead} are winning the last ${long<290?"few":"5"} minutes by ${money(Math.abs(net))}, and price ${moved}.${lead&&Math.abs(move)>=.005&&(net>0)!==(move>0)?` Price is going the other way, so the ${net>0?"buying":"selling"} is not moving it.`:""}`:`Buyers and sellers are about even over the last ${long<290?"few":"5"} minutes, and price ${moved}.`}
  const tile=(k,v,x)=>{const d=el("div");d.append(el("dt",k),el("dd",v),el("dt",x));return d};
  function book(s){if(!s.book)return null;const side=x=>x.reduce((a,[p,q])=>a+p*q,0),b=side(s.book.bids),a=side(s.book.asks);return{b,a,share:100*b/(a+b),spread:s.book.asks[0][0]-s.book.bids[0][0]}}
  function draw(){const s=S;if(!s||!on)return;w("title").textContent=`${s.coin} live${s.price?": $"+price(s.price):""}`;
@@ -61,7 +74,7 @@ if(APP){(()=>{
   const end=nowSec(s);for(const k of s.secs.keys())if(k<end-KEEP)s.secs.delete(k)
   const a=sum(s,end,10),m=sum(s,end,60),f=sum(s,end,300),k=book(s),who=x=>x.share==null?"No trades":x.share>=50?n(x.share,0)+"% buyers":n(100-x.share,0)+"% sellers";
   w("tiles").replaceChildren(tile("Last 10 seconds",who(a),`net ${signed(a.net)}`),tile("Last minute",who(m),`net ${signed(m.net)}`),tile("Last 5 minutes",who(f),held(s,end)<290?"still filling":`net ${signed(f.net)}`),tile("Speed",n(m.n/60,1)+" trades/s",money(m.all)+" in the last minute"),...(k?[tile("Waiting orders",k.share>=50?n(k.share,0)+"% buyers":n(100-k.share,0)+"% sellers",`20 best prices, spread $${n(k.spread,dp(s.price))}`)]:[]));
-  w("read").textContent=reading(s,end);
+  balance(s,end);w("read").textContent=reading(s,end);
   const N=+w("span").value,t=Array.from({length:N},(_,i)=>end-N+i),names=t.map(x=>clockTime(x*1000)),net=t.map(x=>{const r=s.secs.get(x);return r?r.buy-r.sell:0});let p=near(s,t[0]-1),run=0;
   const path=t.map(x=>p=s.secs.get(x)?.close??p),total=net.map(v=>run+=v),still=id=>w(id).matches(":hover");
   legend("l_lg",[["var(--in)","More buying","■"],["var(--out)","More selling","■"]]);
@@ -69,14 +82,22 @@ if(APP){(()=>{
   if(!still("delta"))chart("l_delta",names,[{n:"net",c:"var(--ink2)",v:net}],v=>money(v),{h:170,label:"Net buying each second",even:true,bars:true});
   if(!still("cvd"))chart("l_cvd",names,[{n:"running total",c:"var(--strat)",v:total}],v=>money(v),{h:150,label:"Running total of net buying",even:true});
   const min=+w("min").value,big=s.tape.filter(o=>o.v>=min).slice(0,40);
-  if(!still("tape"))table(w("tape"),["Time","Order","Value","Price"],big.map(o=>[clockTime(o.T),o.buy?"▲ Buy":"▼ Sell",money(o.v),price(o.p)]));
+  if(!still("tape")){table(w("tape"),["Time","Order","Value","Price"],big.map(o=>[clockTime(o.T),o.buy?"▲ Buy":"▼ Sell",money(o.v),price(o.p)]));sides(w("tape"),big.map(o=>o.buy))}
   w("tapeN").textContent=big.length?"":`None of ${money(min)} or more yet. Large orders appear here from the moment you open the page.`;
   const rows=[...s.ladder].sort((x,y)=>y[0]-x[0]),at=rows.findIndex(([q])=>q<=s.price),from=Math.max(0,Math.min(at-8,rows.length-17)),part=rows.slice(from,from+17),now=part.findIndex(([q])=>q<=s.price);
   if(!still("ladder")){table(w("ladder"),["Price from","Bought","Sold","Net"],part.map(([q,r])=>[price(q),money(r.buy),money(r.sell),signed(r.buy-r.sell)]),now);[...w("ladder").tBodies[0].rows].forEach((tr,i)=>{const v=part[i][1].buy-part[i][1].sell,top=Math.max(...part.map(([,r])=>Math.abs(r.buy-r.sell)),1);tr.cells[3].style.color=v>=0?"var(--in)":"var(--out)";tr.cells[3].style.fontWeight=Math.abs(v)>top/2?600:400})}}
- function tick(){if(on&&!paused&&S&&ws&&Date.now()-S.heard>10000){const x=ws;ws=null;x.close();connect()}draw()}
+ function tick(){if(on&&!paused&&S&&ws&&Date.now()-S.heard>(metal(S.coin)?60000:10000)){const x=ws;ws=null;x.close();connect()}draw()}
  w("toggle").onclick=()=>{paused=!paused;w("toggle").textContent=paused?"Resume":"Pause";if(paused){stop()}else connect();draw()};
  for(const k of["span","min"])w(k).onchange=()=>{try{localStorage.setItem(KEY,JSON.stringify({span:w("span").value,min:w("min").value}))}catch{}draw()};
- $("w_coin").addEventListener("change",()=>{if(!on)return;stop();w("tiles").replaceChildren();w("read").textContent="";for(const k of["price","delta","cvd","tape","ladder"])w(k).replaceChildren();if(paused)S=null;else connect();draw()});
- const page=PAGES.scalping,open=page.open;page.open=()=>{open();if(!on){on=true;connect();timer=setInterval(tick,1000)}};page.close=()=>{if(on){on=false;clearInterval(timer);stop()}};page.live=()=>S;
+ const empty=()=>{w("tiles").replaceChildren();w("bal").replaceChildren();w("win").textContent="";w("read").textContent="";for(const k of["price","delta","cvd","tape","ladder"])w(k).replaceChildren()};
+ // Both the scalping and the paper trading page show this panel. It follows one market at a time.
+ LIVE.open=(coin,box)=>{if(w("title").closest("#"+box.id)==null)box.append($("livePanel"));if(on&&coin===COIN)return;if(on)stop();if(coin!==COIN){COIN=coin;S=null;empty()}if(!on){on=true;timer=setInterval(tick,1000)}connect();draw()};
+ LIVE.close=()=>{if(on){on=false;clearInterval(timer);stop()}};
+ LIVE.state=()=>S;
+ // The latest price, and net buying in dollars since `from` (seconds) if every second since then is known.
+ LIVE.price=coin=>on&&!paused&&S&&S.coin===coin&&ws?.readyState===1?S.price:null;
+ LIVE.net=(coin,from)=>{if(LIVE.price(coin)==null)return null;const end=nowSec(S)+1;return held(S,end)>=end-from?sum(S,end,end-from).net:null};
+ const page=PAGES.scalping,open=page.open,here=()=>LIVE.open($("w_coin").value,$("livebox"));page.open=()=>{open();here()};page.close=LIVE.close;page.live=()=>S;
+ $("w_coin").addEventListener("change",()=>{if(on)here()});
 })()}
 </script>

@@ -7,7 +7,7 @@ can't be traded.
 import numpy as np
 import pandas as pd
 
-from .indicators import (_lag, _parts, _true_range, _tri, _wilder, atr, ema, indicator, roc, rsi, sma, stdev, wma)
+from .indicators import (_lag, _parts, _true_range, _tri, _wilder, _windows, atr, ema, indicator, roc, rsi, sma, stdev, wma)
 
 
 def _series(values, like):
@@ -90,7 +90,7 @@ def alma(x, n=9, offset=0.85, sigma=6):
     """Arnaud Legoux moving average"""
     i = np.arange(n)
     w = np.exp(-((i - offset * (n - 1)) ** 2) / (2 * (n / sigma) ** 2))
-    return x.rolling(n).apply(lambda v: v @ w / w.sum(), raw=True)
+    return _windows(x, n, lambda v: v @ w / w.sum())
 
 
 @indicator
@@ -229,7 +229,7 @@ def ichimoku_span_b(d, n=52, displacement=26):
 
 def _since(x, n, pick):
     """Bars since the highest/lowest value of the last n+1 bars (latest one on ties)."""
-    return x.rolling(n + 1).apply(lambda v: pick(v[::-1]), raw=True)
+    return _windows(x, n + 1, lambda v: pick(v[:, ::-1], axis=1))
 
 
 @indicator
@@ -278,7 +278,7 @@ def alligator_lips(d, n=5, offset=3):
 def linreg_slope(x, n=20):
     """Slope of a straight-line fit, in price per bar"""
     w = np.arange(n) - (n - 1) / 2
-    return x.rolling(n).apply(lambda v: v @ w / (w @ w), raw=True)
+    return _windows(x, n, lambda v: v @ w / (w @ w))
 
 
 @indicator
@@ -407,7 +407,7 @@ def connors_rsi(x, n=3, streak_n=2, rank_n=100):
     streak = way.groupby((way != way.shift()).cumsum()).cumsum()
     change = roc(x, 1)
     # Share of the previous rank_n changes that were smaller than this one.
-    rank = change.rolling(rank_n + 1).apply(lambda v: 100 * (v[:-1] < v[-1]).mean(), raw=True)
+    rank = _windows(change, rank_n + 1, lambda v: 100 * (v[:, :-1] < v[:, -1:]).mean(axis=1))
     return (rsi(x, n) + rsi(streak, streak_n) + rank) / 3
 
 
@@ -458,7 +458,7 @@ def bop(d):
 @indicator
 def percent_rank(x, n=100):
     """Percent of the last n values at or below this one"""
-    return x.rolling(n + 1).apply(lambda v: 100 * (v[:-1] <= v[-1]).mean(), raw=True)
+    return _windows(x, n + 1, lambda v: 100 * (v[:, :-1] <= v[:, -1:]).mean(axis=1))
 
 
 # ---- volatility and channels ----
@@ -783,6 +783,76 @@ def fractal_low(d, n=2):
     return dip.where(dip == d.low.rolling(2 * n + 1).min()).ffill()
 
 
+def _sweep_side(high, low, close, swing_high, swing_low, bos_bars, wait):
+    """Bars where a long setup triggers, and the lowest price since its sweep. Shorts use mirrored prices.
+
+    swept: a bar trades below the latest swing low and closes back above it.
+    armed: a close above the swing high before the sweep (break of structure), leaving a fair value gap,
+           which is a bar whose low is above the high two bars earlier.
+    trigger: price comes back into the gap and closes without falling through it.
+    """
+    signal, stop = np.zeros(len(close), bool), np.full(len(close), np.nan)
+    state, floor, ceiling = "", np.nan, np.nan          # floor and ceiling: latest swing low and high
+    for i, (h, l, c) in enumerate(zip(high, low, close)):
+        if state:
+            bottom = min(bottom, l)
+            new_gap = i >= 2 and l > high[i - 2] and (state == "swept" or i == broke + 1)
+            if new_gap:
+                gap = high[i - 2], l
+            elif gap and c < gap[0]:
+                gap = None
+            if state == "swept":
+                if c > target:
+                    state, broke = "armed", i
+                elif c < swept_low or i - since >= bos_bars:
+                    state = ""
+            elif not gap:
+                state = ""
+            elif not new_gap and l <= gap[1]:
+                signal[i], stop[i], state = True, bottom, ""
+            elif i - broke >= wait:
+                state = ""
+        if l < floor:
+            if state != "armed" and c > floor and ceiling > c:
+                state, since, swept_low, bottom, target, gap = "swept", i, l, l, ceiling, None
+            floor = np.nan                              # each swing low is used once
+        if swing_low[i] == swing_low[i]:
+            floor = swing_low[i]
+        if swing_high[i] == swing_high[i]:
+            ceiling = swing_high[i]
+    return signal, stop
+
+
+def _sweep_fvg(d, swing, bos_bars, wait):
+    if min(swing, bos_bars, wait) < 1:
+        raise ValueError("swing, bos_bars and wait must be at least 1")
+    top, dip, window = _lag(d.high, swing), _lag(d.low, swing), 2 * swing + 1
+    top, dip = top.where(top == d.high.rolling(window).max()), dip.where(dip == d.low.rolling(window).min())
+    h, l, c, top, dip = (v.to_numpy(float) for v in (d.high, d.low, d.close, top, dip))
+    lists = lambda *a: [v.tolist() for v in a]  # noqa: E731
+    buy, below = _sweep_side(*lists(h, l, c, top, dip), bos_bars, wait)
+    sell, above = _sweep_side(*lists(-l, -h, -c, -dip, -top), bos_bars, wait)
+    return pd.Series(buy, d.index), pd.Series(sell, d.index), _series(np.where(buy, below, -above), d).ffill()
+
+
+@indicator
+def sweep_fvg_buy(d, swing=5, bos_bars=20, wait=20):
+    """Sweep of a swing low, break of structure up, then a return into the fair value gap"""
+    return _sweep_fvg(d, swing, bos_bars, wait)[0]
+
+
+@indicator
+def sweep_fvg_sell(d, swing=5, bos_bars=20, wait=20):
+    """Sweep of a swing high, break of structure down, then a return into the fair value gap"""
+    return _sweep_fvg(d, swing, bos_bars, wait)[1]
+
+
+@indicator
+def sweep_fvg_stop(d, swing=5, bos_bars=20, wait=20):
+    """Far side of the sweep behind the latest sweep_fvg_buy or sweep_fvg_sell signal"""
+    return _sweep_fvg(d, swing, bos_bars, wait)[2]
+
+
 @indicator
 def correlation(a, b, n=20):
     """Correlation of two series, e.g. correlation(close, symbol("SPY"), 20)"""
@@ -917,7 +987,8 @@ GROUPS = {
                                "dc_lower dc_mid hist_vol rel_volatility chandelier_long chandelier_short",
     "Volume": "obv mfi adl cmf chaikin_osc force_index ease_of_movement pvt volume_osc rvol klinger klinger_signal",
     "Order flow (crypto)": "delta delta_percent delta_sum cvd big_buy big_sell absorbed_buying absorbed_selling",
-    "Levels": "session_open session_end daily_change prev_session_high prev_session_low svp_poc svp_vah svp_val pivot pivot_r1 pivot_s1 pivot_r2 pivot_s2 fractal_high fractal_low",
+    "Levels": "session_open session_end daily_change prev_session_high prev_session_low svp_poc svp_vah svp_val pivot pivot_r1 pivot_s1 pivot_r2 pivot_s2 fractal_high fractal_low "
+              "sweep_fvg_buy sweep_fvg_sell sweep_fvg_stop",
     "Candle patterns": "doji dragonfly_doji gravestone_doji hammer hanging_man inverted_hammer shooting_star "
                        "bullish_engulfing bearish_engulfing bullish_harami bearish_harami piercing_line dark_cloud_cover "
                        "morning_star evening_star three_white_soldiers three_black_crows marubozu_up marubozu_down "

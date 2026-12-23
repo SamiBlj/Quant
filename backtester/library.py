@@ -106,6 +106,10 @@ LIBRARY = [
     _s("Session levels", "SVP HD value area breakout", "close > svp_vah()", "close < svp_poc()"),
     _s("Session levels", "SVP HD value area bounce", "crosses_above(close, svp_val())", "close > svp_vah()",
        stop_loss_pct=3),
+    # Smart money setup, both directions: sweep, break of structure, entry in the gap.
+    # Stop beyond the sweep, target twice the risk. Usual textbook settings, not tuned.
+    _s("Smart money concepts", "Liquidity sweep + BOS + FVG", "sweep_fvg_buy(5, 20, 20)", "",
+       short="sweep_fvg_sell(5, 20, 20)", stop_at="sweep_fvg_stop(5, 20, 20)", target_r=2),
     # Order flow: only runs on symbols that have it, such as BTCUSD
     _s("Order flow", "Order flow trend", "delta_sum(50) > 0 and close > sma(50)", "delta_sum(50) < 0"),
     _s("Order flow", "Big buy follow-through", "big_buy(99) and close > open", "big_sell(99)", max_hold_bars=24),

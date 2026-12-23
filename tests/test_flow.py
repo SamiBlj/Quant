@@ -123,8 +123,8 @@ def test_binance_download_and_top_up(monkeypatch, tmp_path):
     assert len(d) == 2500 and d.index.is_unique and (d.index.to_series().diff().dropna() == pd.Timedelta("5min")).all()
     assert d.index[-1].timestamp() * 1000 + 300_000 <= now       # the unfinished bar is left out
     assert (d.buy_volume == 60).all()
-    file = tmp_path / "binance_BTCUSDT_5m.csv"
-    pd.read_csv(file, index_col=0).iloc[:-20].to_csv(file)
+    file = tmp_path / "binance_BTCUSDT_5m.pkl"
+    pd.read_pickle(file).iloc[:-20].to_pickle(file)
     calls.clear()
     again = binance.load("BTCUSDT", "5m", start, tmp_path)
     assert len(calls) == 1 and again.equals(d)
@@ -157,6 +157,10 @@ def test_scalping_page_requests(server, monkeypatch):  # noqa: F811
     status, text = server("/scalp", ask)
     assert status == 200 and len(json.loads(text)["rows"]) == 9
     assert server("/flow", {**ask, "coin": "../x"})[0] == 400
+    books = []
+    monkeypatch.setattr(scalp, "order_book", books.append)
+    for name, market in (("XAUUSD", "XAUUSDT"), ("XAGUSD", "XAGUSDT")):
+        assert server("/flow", {**ask, "coin": name})[0] == 200 and books[-1] == market
 
 
 def test_long_runs_are_thinned_for_drawing(server, tmp_path):  # noqa: F811

@@ -5,10 +5,13 @@ Everything is set in config.toml. Add --library to include the ready-made strate
 """
 import argparse
 import dataclasses
+import multiprocessing
+import os
 import re
 import sys
 import tomllib
 import webbrowser
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import pandas as pd
@@ -22,6 +25,8 @@ from backtester.rules import RuleError
 
 GENERAL = {"tickers": [], "start": "2015-01-01", "end": "", "interval": "1d", "train_pct": 70}
 RISK = set(engine.RISK)
+MAX_COST = 10            # highest slippage or commission allowed, percent per side
+BIG = 3_000_000          # bars times strategies; above this, use several processor cores
 INTERVALS = ("1m", "5m", "15m", "30m", "1h", "1d", "1wk", "1mo")
 
 
@@ -44,6 +49,11 @@ def make_settings(values, where):
         raise ConfigError(f"{where}: position_pct must be between 0 and 100")
     if s.cash <= 0 or s.stop_loss_pct >= 100 or s.trailing_stop_pct >= 100:
         raise ConfigError(f"{where}: cash must be above 0, and stops below 100")
+    for k, name in (("slippage_pct", "Slippage"), ("commission_pct", "Commission")):
+        if getattr(s, k) > MAX_COST:
+            raise ConfigError(f"{where}: {name} is set to {getattr(s, k):g}% per side. That is a cost you pay on every "
+                              f"trade, so it can't be above {MAX_COST}%. A typical value is 0.05. "
+                              "How much you put into each trade is a separate setting, % of balance per trade.")
     return s
 
 
@@ -79,6 +89,8 @@ def check(general, base, strategies):
             raise ConfigError(f"{where} needs a buy rule, a buy_at price or a short rule")
         if st.get("short") and (st.get("buy_at") or st.get("sell_at")):
             raise ConfigError(f"{where}: buy_at and sell_at can't be combined with short")
+        if st.get("target_r") and not st.get("stop_at"):
+            raise ConfigError(f"{where}: target_r is a multiple of the distance to stop_at, so set stop_at too")
         risk = {k: v for k, v in st.items() if k in RISK}
         st["settings"] = make_settings({**base, **risk}, where)
     return general, strategies
@@ -124,6 +136,32 @@ def uses_flow(strategy):
     return strategy.get("style") == "Scalping (crypto)" or any(re.search(rf"\b{name}\s*\(", text) for name in FLOW)
 
 
+def _worker(*shared):
+    _worker.shared = shared
+
+
+def _run_one(st):
+    d, start, train_pct = _worker.shared
+    return engine.run_strategy(d, st, st["settings"], start, None, train_pct)
+
+
+def _uses_symbol(st):
+    return any("symbol" in str(p.get(k) or "").lower() for p in [st, *st.get("parts", [])] for k in (*engine.RULES, *engine.LEVELS))
+
+
+def run_strategies(d, strategies, start, symbol, train_pct):
+    """Results in the order given. Long runs are shared between processor cores."""
+    here = lambda st: engine.run_strategy(d, st, st["settings"], start, symbol, train_pct)  # noqa: E731
+    # Rules that load another symbol stay here, so two processes never download the same file.
+    away = [st for st in strategies if not _uses_symbol(st)]
+    cores = min(4, (os.cpu_count() or 2) // 2, len(away))
+    if len(d) * len(away) < BIG or cores < 2:
+        return [here(st) for st in strategies]
+    with ProcessPoolExecutor(cores, multiprocessing.get_context("spawn"), _worker, (d, start, train_pct)) as pool:
+        jobs = {id(st): pool.submit(_run_one, st) for st in away}
+        return [jobs[id(st)].result() if id(st) in jobs else here(st) for st in strategies]
+
+
 def run_all(general, base, strategies, sources):
     """Test every strategy on every ticker. Returns (results, errors, notes)."""
     notes = []
@@ -144,14 +182,15 @@ def run_all(general, base, strategies, sources):
             if not d["volume"].sum() > 0:
                 notes.append(f"{ticker}: there is no volume data, so volume strategies (including SVP HD) make no trades.")
             start = int(d.index.searchsorted(pd.Timestamp(begin)))
+            late = d.index[start] - pd.Timestamp(begin)
+            if late > pd.Timedelta(days=30):
+                notes.append(f"{ticker}: the first usable price is from {d.index[start]:%Y-%m-%d}, so the test starts there.")
             split = start + int((len(d) - start) * general["train_pct"] / 100)
-            runs, skipped, shown = [], [], (*engine.RULES, *engine.LEVELS, *engine.RISK)
+            runs, shown = [], (*engine.RULES, *engine.LEVELS, *engine.RISK)
             has_flow = "buy_volume" in d or "delta" in d
-            for st in strategies:
-                if not has_flow and uses_flow(st):
-                    skipped.append(st["name"])
-                    continue
-                r = engine.run_strategy(d, st, st["settings"], start, symbol, general["train_pct"])
+            skipped = [st["name"] for st in strategies if not has_flow and uses_flow(st)]
+            usable = [st for st in strategies if st["name"] not in skipped]
+            for st, r in zip(usable, run_strategies(d, usable, start, symbol, general["train_pct"])):
                 r["rules"] = {p["name"]: "; ".join(f"{k.replace('_', ' ')}: {p[k]}" for k in shown if p.get(k))
                               for p in st["parts"]} if st.get("parts") else {k: v for k, v in st.items() if k in (*engine.RULES, *engine.LEVELS, *RISK) and v}
                 r["style"] = st.get("style", "Your strategies")

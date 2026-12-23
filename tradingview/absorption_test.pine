@@ -1,0 +1,67 @@
+//@version=6
+// Absorption test. Use on BINANCE:ETHUSDT, 1 minute chart.
+// Buy:   net selling bigger than 75% of the last 1,000 bars, yet the bar closed up.
+// Short: net buying bigger than 75% of the last 1,000 bars, yet the bar closed down.
+// TradingView has no real buy/sell volume, so it is estimated from second bars.
+strategy("Absorption test", overlay = true, initial_capital = 1000,
+     default_qty_type = strategy.percent_of_equity, default_qty_value = 100, pyramiding = 0,
+     commission_type = strategy.commission.percent, commission_value = 0.05,
+     margin_long = 0, margin_short = 0)
+
+percent  = input.float(75, "Bigger than % of past bars", minval = 1, maxval = 99.9)
+lookback = input.int(1000, "Past bars to compare", minval = 200, maxval = 5000)
+stopPct  = input.float(0.3, "Stop loss %", minval = 0.01, step = 0.05)
+takePct  = input.float(0.3, "Take profit %", minval = 0.01, step = 0.05)
+maxBars  = input.int(10, "Max bars held", minval = 1)
+smallTf  = input.string("1S", "Estimate from", options = ["1S", "5S", "10S", "15S", "30S", "1"],
+     tooltip = "1S is the closest match. Larger values cover more days but miss more signals. 1 means 1 minute: use it on 5 minute charts or higher.")
+
+if timeframe.in_seconds(smallTf) >= timeframe.in_seconds()
+    runtime.error("Use a chart with bigger bars than 'Estimate from', for example 1 minute.")
+
+// ---- Estimated delta: volume of rising second bars minus falling ones ----
+signedVolume() =>
+    var int dir = 0
+    dir := close > open ? 1 : close < open ? -1 : close > close[1] ? 1 : close < close[1] ? -1 : dir
+    volume * dir
+
+array<float> parts = request.security_lower_tf(syminfo.tickerid, smallTf, signedVolume(), calc_bars_count = 100000)
+float delta = parts.size() > 0 ? parts.sum() : na
+
+// ---- Is it big compared with earlier bars? This bar is not part of the comparison ----
+var array<float> pastSizes = array.new<float>()
+float limit = pastSizes.size() >= 200 ? pastSizes.percentile_linear_interpolation(percent) : na
+bool isBig = not na(delta) and not na(limit) and math.abs(delta) > limit
+if not na(delta)
+    pastSizes.push(math.abs(delta))
+    if pastSizes.size() > lookback
+        pastSizes.shift()
+
+bool absorbedSelling = isBig and delta < 0 and close > open
+bool absorbedBuying  = isBig and delta > 0 and close < open
+
+// ---- Orders: decided at the bar's close, filled at the next bar's open ----
+toTicks(float pct) =>
+    math.max(1, math.round(close * pct / 100 / syminfo.mintick))
+
+float pos = strategy.position_size
+float avg = strategy.position_avg_price
+int held = pos != 0 ? bar_index - strategy.opentrades.entry_bar_index(strategy.opentrades - 1) : 0
+
+if absorbedSelling and pos <= 0
+    strategy.entry("Long", strategy.long)
+    strategy.exit("Long exit", "Long", profit = toTicks(takePct), loss = toTicks(stopPct))
+else if absorbedBuying and pos >= 0
+    strategy.entry("Short", strategy.short)
+    strategy.exit("Short exit", "Short", profit = toTicks(takePct), loss = toTicks(stopPct))
+else if pos > 0
+    strategy.exit("Long exit", "Long", limit = avg * (1 + takePct / 100), stop = avg * (1 - stopPct / 100))
+    if held >= maxBars - 1
+        strategy.close("Long", comment = "Max bars")
+else if pos < 0
+    strategy.exit("Short exit", "Short", limit = avg * (1 - takePct / 100), stop = avg * (1 + stopPct / 100))
+    if held >= maxBars - 1
+        strategy.close("Short", comment = "Max bars")
+
+plotshape(absorbedSelling, "Absorbed selling", shape.triangleup, location.belowbar, color.green, size = size.tiny)
+plotshape(absorbedBuying, "Absorbed buying", shape.triangledown, location.abovebar, color.red, size = size.tiny)

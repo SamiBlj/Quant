@@ -4,7 +4,7 @@ import pytest
 
 import app
 import backtest
-from backtester import data, engine
+from backtester import data, engine, indicators, report
 from backtester.indicators import INDICATORS, indicator
 from backtester.library import LIBRARY
 from backtester.rules import RuleError, evaluate, level, peeks_ahead
@@ -294,7 +294,68 @@ def test_combined_system_is_the_sum_of_its_parts():
     assert whole["metrics"]["exposure"] == pytest.approx(np.mean([r["metrics"]["exposure"] for r in alone]))
 
 
+def test_every_short_bar_goes_back_two_years():
+    ago = pd.Timestamp.now() - pd.Timedelta(days=729)
+    for interval in ("1m", "5m", "15m", "30m", "1h"):
+        for name in ("BTCUSD", "XAUUSD", "EURUSD", "SPX"):
+            symbol = data.resolve(name, interval)[0]
+            assert pd.Timestamp(data.limit_start("2015-01-01", interval, symbol, 60)[0]) <= ago, (name, interval)
+
+
+def test_fast_windows_match_pandas():
+    x = pd.Series(np.random.default_rng(1).normal(size=900).cumsum())
+    x[200] = np.nan
+    w = np.arange(1, 8)
+    for f, g in ((lambda v: v @ w, lambda v: v @ w), (lambda v: v.max(axis=1) - v.mean(axis=1), lambda v: v.max() - v.mean())):
+        for chunk in (1, 100, 5000):
+            pd.testing.assert_series_equal(indicators._windows(x, 7, f, chunk), x.rolling(7).apply(g, raw=True))
+    assert indicators._windows(x[:3], 7, lambda v: v @ w).isna().all()
+
+
+def test_several_cores_give_the_same_results(monkeypatch):
+    d = random_prices(700)
+    _, strategies = backtest.check({**backtest.GENERAL, "tickers": ["X"]}, {},
+                                   [s for s in LIBRARY if s["name"] in ("MACD cross", "Three-part system") or s["name"].startswith("RSI")])
+    one = backtest.run_strategies(d, strategies, 250, None, 70)
+    monkeypatch.setattr(backtest, "BIG", 0)
+    many = backtest.run_strategies(d, strategies, 250, None, 70)
+    assert [r["name"] for r in many] == [r["name"] for r in one]
+    for a, b in zip(one, many):
+        assert a["equity"].equals(b["equity"]) and a["metrics"] == b["metrics"] and len(a["trades"]) == len(b["trades"])
+
+
 def test_few_strategies_can_go_back_further_on_crypto():
     many, few = (data.limit_start("2015-01-01", "15m", "BTCUSDT", k)[0] for k in (6, 5))
-    assert (pd.Timestamp(many) - pd.Timestamp(few)).days == 3 * 270
+    assert (pd.Timestamp(many) - pd.Timestamp(few)).days == 2920 - 1095
     assert data.limit_start("2015-01-01", "15m", "AAPL", 1) == data.limit_start("2015-01-01", "15m", "AAPL", 50)
+
+
+def test_profits_and_losses_go_into_the_next_trade():
+    price = [100, 100, 110, 110, 110, 88, 88, 88, 88]       # up 10%, then down 20%
+    d = pd.DataFrame({k: np.array(price, float) for k in ("open", "high", "low", "close")}, index=pd.bdate_range("2024-01-01", periods=9))
+    on = lambda *bars: np.isin(np.arange(9), bars)  # noqa: E731
+    sig = {"buy": on(0, 3, 6), "sell": on(1, 4), "short": on(), "cover": on()}
+    s = engine.Settings(cash=1000, slippage_pct=0, commission_pct=0, commission_flat=0)
+    _, trades = engine.simulate(d, sig, s)
+    assert [round(t["shares"] * t["entry"], 6) for t in trades] == [1000, 1100, 880]
+    half = engine.simulate(d, sig, engine.Settings(cash=1000, position_pct=50, slippage_pct=0, commission_pct=0, commission_flat=0))[1]
+    assert [round(t["shares"] * t["entry"], 6) for t in half] == [500, 525, 472.5]
+
+
+def test_a_late_first_price_is_mentioned(tmp_path):
+    f = tmp_path / "late.csv"
+    random_prices(300).rename_axis("date").to_csv(f)
+    general, st = backtest.check({**backtest.GENERAL, "tickers": [str(f)], "start": "2001-01-01"}, {}, [LIBRARY[0]])
+    notes = backtest.run_all(general, engine.Settings(), st, [])[2]
+    assert any("first usable price" in n for n in notes)
+
+
+def test_page_lists_only_the_latest_trades_but_counts_all():
+    d = random_prices(900)
+    _, st = backtest.check({**backtest.GENERAL, "tickers": ["X"]}, {}, [{"name": "a", "buy": "close > sma(3)", "sell": "close < sma(3)"}])
+    run = {**engine.run_strategy(d, st[0], st[0]["settings"], 0, None), "rules": {}, "style": ""}
+    hold = engine.buy_and_hold(d, engine.Settings(), 0)
+    results = [("X", d, 0, [run], hold, {"split": 600, "rows": []})]
+    full, short = (report.payload(results, "", latest=k)["tickers"][0]["runs"][0] for k in (0, 5))
+    assert len(full["trades"]) == len(run["trades"]) > 50 and short["trades"] == full["trades"][-5:]
+    assert short["metrics"] == full["metrics"]

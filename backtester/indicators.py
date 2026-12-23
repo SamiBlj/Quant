@@ -25,6 +25,21 @@ def _lag(x, n):
     return x.shift(n)
 
 
+def _windows(x, n, f, chunk=20_000):
+    """f over every window of n values. f gets a table with one window per row.
+    Same as rolling(n).apply(f), but many times faster on long histories."""
+    v = x.to_numpy(float)
+    out = np.full(len(v), np.nan)
+    if len(v) >= n:
+        rows = np.lib.stride_tricks.sliding_window_view(v, n)
+        for i in range(0, len(rows), chunk):        # in pieces, to keep memory small
+            part = rows[i:i + chunk]
+            with np.errstate(invalid="ignore"):
+                got = np.asarray(f(part), float)
+            out[n - 1 + i:n - 1 + i + len(part)] = np.where(np.isnan(part).any(axis=1), np.nan, got)
+    return pd.Series(out, index=x.index)
+
+
 def _wilder(x, n):
     return x.ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
 
@@ -60,7 +75,7 @@ def ema(x, n=20):
 def wma(x, n=20):
     """Linearly weighted moving average"""
     w = np.arange(1, n + 1)
-    return x.rolling(n).apply(lambda v: v @ w / w.sum(), raw=True)
+    return _windows(x, n, lambda v: v @ w / w.sum())
 
 
 @indicator
@@ -128,7 +143,7 @@ def williams_r(d, n=14):
 def cci(d, n=20):
     """Commodity channel index"""
     tp = (d.high + d.low + d.close) / 3
-    mad = tp.rolling(n).apply(lambda v: np.abs(v - v.mean()).mean(), raw=True)
+    mad = _windows(tp, n, lambda v: np.abs(v - v.mean(axis=1, keepdims=True)).mean(axis=1))
     return (tp - tp.rolling(n).mean()) / (0.015 * mad.replace(0, np.nan))
 
 

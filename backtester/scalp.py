@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import requests
 
+from .binance import FUTURES, FUTURES_URL
 from .engine import LEVELS, RULES, Settings, run_window
 from .indicators import atr
 from .indicators_flow import _delta
@@ -26,7 +27,7 @@ def test(d, start, cost):
     days = max((d.index[-1] - d.index[start]).total_seconds() / 86400, 1)
     rows = []
     for st in SCALPING:
-        sig = {**{k: evaluate(st.get(k), d) for k in RULES}, **{k: level(st.get(k), d) for k in LEVELS}}
+        sig = {**{k: evaluate(st.get(k), d) for k in RULES}, **{k: level(st.get(k), d, at_close=k == "stop_at") for k in LEVELS}}
         paid = Settings(slippage_pct=cost, max_hold_bars=st.get("max_hold_bars", 0))
         _, trades, free = run_window(d, sig, dataclasses.replace(paid, slippage_pct=0), start, n)
         full, early, late = (run_window(d, sig, paid, a, b)[2] for a, b in ((start, n), (start, split), (split, n)))
@@ -77,14 +78,15 @@ def now(d, cost):
 def order_book(symbol, get=requests.get):
     """Waiting buy and sell orders close to the price right now. None if unavailable."""
     try:
-        r = get(BOOK_URL, params={"symbol": symbol, "limit": 5000}, timeout=8)
+        futures = symbol in FUTURES
+        r = get(FUTURES_URL + "depth" if futures else BOOK_URL, params={"symbol": symbol, "limit": 1000 if futures else 5000}, timeout=8)
         r.raise_for_status()
         raw = r.json()
         bids, asks = (np.array(raw[k], float) for k in ("bids", "asks"))
         mid = (bids[0, 0] + asks[0, 0]) / 2
     except (requests.RequestException, ValueError, KeyError, IndexError):
         return None
-    # The feed is cut at 5,000 prices a side, so compare over a distance both sides cover.
+    # The feed is cut at 5,000 prices a side (1,000 for futures), so compare over a distance both sides cover.
     reach = min(0.1, 100 * (1 - bids[-1, 0] / mid), 100 * (asks[-1, 0] / mid - 1))
     near_b, near_a = bids[bids[:, 0] >= mid * (1 - reach / 100)], asks[asks[:, 0] <= mid * (1 + reach / 100)]
 
